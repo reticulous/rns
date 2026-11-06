@@ -182,6 +182,7 @@ static struct {
     uint64_t packets_out;
     uint64_t bytes_in;
     uint64_t bytes_out;
+    uint32_t busy_yields;   /* main-loop turns handed to IDLE under saturation */
 } s_stats;
 
 static TickType_t s_lastPublishTick = 0;
@@ -375,7 +376,8 @@ static double ourDestRetryDelay(int attempts) {
 /* A link or channel waiting for a path asks again this often inside its budget. */
 #define RNSD_PATH_REASK_S             30.0
 
-/* The task's main loop yields one tick after this much work without blocking. */
+/* After this much work without an idle poll, the task's main loop lets its
+ * core's IDLE task run once. */
 #define RNSD_BUSY_YIELD_US            100000
 
 /* ─────────────── Identity ─────────────── */
@@ -3591,6 +3593,7 @@ static void publishStats(void)
     storageSet("rnsd.stats.packets_out", (int)(s_stats.packets_out & 0x7fffffff));
     storageSet("rnsd.stats.bytes_in",    (int)(s_stats.bytes_in    & 0x7fffffff));
     storageSet("rnsd.stats.bytes_out",   (int)(s_stats.bytes_out   & 0x7fffffff));
+    storageSet("rnsd.stats.busy_yields", (int)(s_stats.busy_yields & 0x7fffffff));
     storageSet("rnsd.stats.link.repairs_sent",
                (int)(RNS::Transport::link_repairs_sent() & 0x7fffffff));
     storageSet("rnsd.stats.link.repairs_helped",
@@ -9105,17 +9108,25 @@ static void rnsdTaskMain(void*)
      * starve every lower-priority task on its core, IDLE included, into the
      * task watchdog. Each wake first polls without blocking: finding nothing
      * to do means the rings ran dry, so the task is idle and blocks for the
-     * next deadline. Past RNSD_BUSY_YIELD_US without such an idle moment,
-     * give the core up for one tick; the backlog waits in the rings
-     * meanwhile. A steady stream the task keeps up with never yields. */
+     * next deadline. Past RNSD_BUSY_YIELD_US without such an idle moment the
+     * task drops to the IDLE task's priority and yields, staying ready: IDLE
+     * (ahead of it in the ready list) runs and feeds the watchdog until the
+     * next tick's time slice, or until a task above IDLE becomes ready, and
+     * the task then restores its own priority. Ready tasks of the task's
+     * own priority are already time-sliced with it. A steady stream the task
+     * keeps up with never yields. */
     int64_t busySince = esp_timer_get_time();
+    const UBaseType_t ownPrio = uxTaskPriorityGet(nullptr);
 
     for (;;) {
         if (!itsPoll(0)) {
             busySince = esp_timer_get_time();
             itsPoll(nextDeadline());
         } else if (esp_timer_get_time() - busySince >= RNSD_BUSY_YIELD_US) {
-            vTaskDelay(1);
+            vTaskPrioritySet(nullptr, tskIDLE_PRIORITY);
+            taskYIELD();
+            vTaskPrioritySet(nullptr, ownPrio);
+            s_stats.busy_yields++;
             busySince = esp_timer_get_time();
         }
 

@@ -56,7 +56,11 @@ public:
  * from its onInit() — instead of self-spawning a task that waits for rnsd — and
  * the orchestrator drives them: start walks registration order (deps first),
  * stop walks it in reverse (dependents first). `rnsd.up` is the observable
- * up/down signal. A stop hook stops abruptly and frees all held memory.
+ * up/down signal. A stop hook stops abruptly and frees all held memory, and
+ * returns only once its component is down, so the hooks after it still find
+ * what they tear down working. A hook whose task parks itself may wait for
+ * the park, bounded (3 s): stop runs on the CLI task (`rns stop`), never on
+ * a component's own task.
  *
  * Every task an ecosystem component spawns runs at FreeRTOS priority 1. The
  * ecosystem is a pipeline — an interface produces what rnsd consumes, rnsd
