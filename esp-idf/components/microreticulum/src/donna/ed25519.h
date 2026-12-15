@@ -23,6 +23,11 @@ void ed25519_randombytes_unsafe(void *out, size_t count);
 
 void curved25519_scalarmult_basepoint(curved25519_key pk, const curved25519_key e);
 
+typedef struct { unsigned long long w[48]; } x25519_walk;
+
+void x25519_walk_start(x25519_walk *w, const curved25519_key k);
+void x25519_walk_next(x25519_walk *w, unsigned char (*u)[32], size_t n);
+
 #if defined(__cplusplus)
 }
 #endif

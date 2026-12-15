@@ -7,6 +7,7 @@
  */
 #include "rnsd.h"
 #include "rnsd_peers.h"
+#include "rnsd_stamps.h"
 #include "mem.h"
 #include "spangap.h"
 #include "compat.h"       /* millis() — the announce beat's clock */
@@ -64,6 +65,7 @@
 
 #include <cctype>
 #include <cstring>
+#include <strings.h>
 #include <cstdlib>
 #include <string>
 #include <memory>
@@ -3602,6 +3604,11 @@ static void publishStats(void)
                (int)(RNS::Transport::announce_rate_blocks() & 0x7fffffff));
     storageSet("rnsd.stats.announce.queue_drops",
                (int)(RNS::Transport::announce_queue_drops() & 0x7fffffff));
+    rnsd_stamp_stats_t st;
+    rnsdStampStats(&st);
+    storageSet("rnsd.stats.stamps.made",     (int)(st.made & 0x7fffffff));
+    storageSet("rnsd.stats.stamps.failed",   (int)(st.failed & 0x7fffffff));
+    storageSet("rnsd.stats.stamps.rejected", (int)(RNS::Transport::stamp_rejects() & 0x7fffffff));
     int activeIfaces = 0;
     for (int j = 0; j < RNSD_MAX_IFACES; j++) {
         auto& i = s_ifaces[j];
@@ -5464,6 +5471,7 @@ static const char* tdrName(unsigned reason)
 }
 
 static RNS::Link s_probe_link{RNS::Type::NONE};
+static std::string s_probe_link_pending;
 
 static void onProbeLinkEstablished(RNS::Link& link)
 {
@@ -5522,6 +5530,7 @@ static void onCmdLinkOpen(const char* key, const char* val)
     if (!val || !*val) { storageUnset(key); return; }
 
     std::string cmd = val;
+    const std::string original = cmd;
     storageUnset(key);  /* consume — single-shot */
 
     /* Special verb: teardown the active probe link. */
@@ -5583,6 +5592,21 @@ static void onCmdLinkOpen(const char* key, const char* val)
         return;
     }
 
+    /* A storage subscriber does not wait: while the link request's key is
+     * searched for, the command is remembered and replayed by onLinkKeysReady. */
+    RNS::Bytes lr_prv, lr_sig;
+    switch (rnsdLinkKeys(dh, lr_prv, lr_sig)) {
+    case RNSD_LR_KEYS_PENDING:
+        info("rnsd link: stamping the link request to %s, opening once it is made", hash_hex.c_str());
+        s_probe_link_pending = original;
+        return;
+    case RNSD_LR_KEYS_FAILED:
+        warn("rnsd link: no link request stamp for %s could be made", hash_hex.c_str());
+        return;
+    case RNSD_LR_KEYS_READY:
+        break;
+    }
+
     if (s_probe_link) {
         warn("rnsd link: previous probe link still exists, replacing");
         try { s_probe_link.teardown(); } catch (...) {}
@@ -5596,7 +5620,7 @@ static void onCmdLinkOpen(const char* key, const char* val)
                                   app_name.c_str(), aspects.c_str());
         info("rnsd link: opening Link → %s aspect=%s",
              hash_hex.c_str(), aspect.c_str());
-        s_probe_link = RNS::Link(out_dest);
+        s_probe_link = RNS::Link(out_dest, lr_prv, lr_sig);
         s_probe_link.set_link_established_callback(onProbeLinkEstablished);
         s_probe_link.set_link_closed_callback(onProbeLinkClosed);
         s_probe_link.set_packet_callback(onProbeLinkPacket);
@@ -6726,7 +6750,36 @@ static bool linkKickoff(link_conn_t& c)
             storageEnd();
             return true;   /* terminal — caller stops retrying */
         }
-        c.link = RNS::Link(out_dest);
+        /* The link request carries a stamp, and its key may take a second to
+         * find. Meanwhile the slot waits in awaiting_path — the one state
+         * consumers read as "not yet" rather than "failed" — with its path
+         * deadline stretched past the search, and onLinkKeysReady (or the next
+         * tick) brings it back here. */
+        RNS::Bytes lr_prv, lr_sig;
+        switch (rnsdLinkKeys(c.dest_hash, lr_prv, lr_sig)) {
+        case RNSD_LR_KEYS_PENDING: {
+            double now = RNS::Utilities::OS::time();
+            if (c.state != LST_AWAITING_PATH) {
+                c.state = LST_AWAITING_PATH;
+                c.path_asked_at = now;
+                linkPublishState(c);
+            }
+            if (c.path_deadline < now + RNS::Cryptography::Stamps::LR_STAMP_TIMEOUT + 5.0)
+                c.path_deadline = now + RNS::Cryptography::Stamps::LR_STAMP_TIMEOUT + 5.0;
+            return false;
+        }
+        case RNSD_LR_KEYS_FAILED:
+            c.state = LST_FAILED;
+            storageBegin();
+            linkSetError(c, "stamp_failed");
+            linkPublishState(c);
+            storageEnd();
+            c.dead_at = RNS::Utilities::OS::time();
+            return true;
+        case RNSD_LR_KEYS_READY:
+            break;
+        }
+        c.link = RNS::Link(out_dest, lr_prv, lr_sig);
         c.link.set_link_established_callback(onLinkEstablishedCb);
         c.link.set_link_closed_callback(onLinkClosedCb);
         c.link.set_packet_callback(onLinkPacketCb);
@@ -8048,7 +8101,28 @@ static bool chanKickoff(chan_conn_t& c) {
                  c.aspect.c_str(), c.dest_hash.toHex().c_str());
             c.state = LST_FAILED; chanSetError(c, "aspect_mismatch"); chanPublishState(c); return true;
         }
-        c.link = RNS::Link(out_dest);
+        /* A stamped key for the hidden link's request; see linkKickoff. */
+        RNS::Bytes lr_prv, lr_sig;
+        switch (rnsdLinkKeys(c.dest_hash, lr_prv, lr_sig)) {
+        case RNSD_LR_KEYS_PENDING: {
+            double now = RNS::Utilities::OS::time();
+            if (c.state != LST_AWAITING_PATH) {
+                c.state = LST_AWAITING_PATH;
+                c.path_asked_at = now;
+                chanPublishState(c);
+            }
+            if (c.path_deadline < now + RNS::Cryptography::Stamps::LR_STAMP_TIMEOUT + 5.0)
+                c.path_deadline = now + RNS::Cryptography::Stamps::LR_STAMP_TIMEOUT + 5.0;
+            return false;
+        }
+        case RNSD_LR_KEYS_FAILED:
+            c.state = LST_FAILED; chanSetError(c, "stamp_failed"); chanPublishState(c);
+            c.dead_at = RNS::Utilities::OS::time();
+            return true;
+        case RNSD_LR_KEYS_READY:
+            break;
+        }
+        c.link = RNS::Link(out_dest, lr_prv, lr_sig);
         c.link.set_link_established_callback(onChanLinkEstablishedCb);
         c.link.set_link_closed_callback(onChanLinkClosedCb);
         /* No packet callback: the Channel consumes CHANNEL-context packets via
@@ -8326,6 +8400,60 @@ static void channelTick() {
             default: break;
         }
     }
+}
+
+/* A link-request key search for `dest_hash` ended: every link and channel
+ * waiting on one is kicked off again at once (each takes its own pair, or
+ * fails with stamp_failed), and a probe link the CLI asked for is replayed. */
+static void onLinkKeysReady(const RNS::Bytes& dest_hash)
+{
+    bool reachable = RNS::Transport::has_path(dest_hash) && RNS::Identity::recall(dest_hash);
+    for (int j = 0; reachable && s_link_conns && j < RNSD_MAX_LINK_CONNS; j++) {
+        link_conn_t& c = s_link_conns[j];
+        if (c.used && c.state == LST_AWAITING_PATH && c.dest_hash == dest_hash) linkKickoff(c);
+    }
+    for (int j = 0; reachable && s_chan_conns && j < RNSD_MAX_CHAN_CONNS; j++) {
+        chan_conn_t& c = s_chan_conns[j];
+        if (c.used && c.state == LST_AWAITING_PATH && c.dest_hash == dest_hash) chanKickoff(c);
+    }
+    if (!s_probe_link_pending.empty() &&
+        strncasecmp(s_probe_link_pending.c_str(), dest_hash.toHex().c_str(), RNSD_DEST_HASH_LEN * 2) == 0) {
+        std::string pending;
+        pending.swap(s_probe_link_pending);
+        onCmdLinkOpen("rnsd.cmd.link.open", pending.c_str());
+    }
+}
+
+/* A hosted destination's announce stamp was just made. Every announce of it
+ * until now was held, so it is aired at once on every interface — that one
+ * destination only, not the node's whole replay. */
+static void onDestStampReady(const RNS::Bytes& dest_hash)
+{
+    if (!s_ifaces) return;
+    int n = 0;
+    for (int s = 0; s < RNSD_MAX_IFACES; s++) {
+        iface_t& ifc = s_ifaces[s];
+        if (!ifc.used || !ifc.mr_iface) continue;
+        try {
+            for (int j = 0; s_our_dests && j < RNSD_MAX_OUR_DESTS; j++) {
+                our_dest_t& c = s_our_dests[j];
+                if (!c.used || !c.listener_dest || !c.want_announce || c.listener_hash != dest_hash) continue;
+                c.listener_dest.announce(c.last_announce_data, /*path_response=*/false, ifc.mr_iface);
+                n++;
+            }
+            if (s_probe_dest && s_probe_dest.hash() == dest_hash && storageGetInt("s.rnsd.announce_probe", 0)) {
+                s_probe_dest.announce({}, /*path_response=*/false, ifc.mr_iface);
+                n++;
+            }
+            if (s_rm_dest && s_rm_dest.hash() == dest_hash) {
+                s_rm_dest.announce(s_rm_announce_data, /*path_response=*/false, ifc.mr_iface);
+                n++;
+            }
+        } catch (const std::exception& e) {
+            err("announce for %s threw: %s", dest_hash.toHex().c_str(), e.what());
+        }
+    }
+    if (n) info("announced %s now that its stamp is made", dest_hash.toHex().c_str());
 }
 
 /* ─────────────── `clink` test consumer task ───────────────
@@ -9031,6 +9159,17 @@ static void rnsdTaskMain(void*)
                 info("transport_enabled -> %d (live)", (int)en);
             }
         });
+        /* Stamps, both ways and live (README "Stamps"). The worker and the
+         * requester are in place before start(), since the first announce or
+         * path request may want a stamp. */
+        NOW_AND_ON_CHANGE("s.rnsd.stamps.generate", {
+            RNS::Transport::stamps_generate(storageGetInt(key, 1) != 0);
+        });
+        NOW_AND_ON_CHANGE("s.rnsd.stamps.enforce", {
+            RNS::Transport::stamps_enforce(storageGetInt(key, 1) != 0);
+        });
+        rnsdStampsStart(xTaskGetCurrentTaskHandle(), onDestStampReady, onLinkKeysReady);
+        RNS::Transport::set_stamp_requester(rnsdStampRequest);
         s_reticulum->start();
         /* Central gw-signal hook: see onInboundPacketFilter. Set after start so
          * the stack is up; it only observes (always accepts). */

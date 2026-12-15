@@ -73,7 +73,9 @@ Our deltas, by category:
   implementation — and X25519 ECDH runs per opportunistic packet outside an
   established Link. `Hashes`, `HKDF`, `Fernet`, `Token`,
   `X25519`, `Ed25519` are rewritten; `AES`/`HMAC`/`Random`/`PKCS7` are
-  header-only; `CBC` was dropped.
+  header-only; `CBC` was dropped. `Stamps` is new (§1.1.4), and so is the one
+  addition to the vendored donna, `x25519_walk_*` at the end of `ed25519.c`,
+  which needs donna's internal point arithmetic.
 - **PKCS#7 padding fills every byte with the pad length**, `data + bytes([n])*n`,
   not zeroes with the length in the last byte. Both the reference unpadder and
   this one read only that last byte, so the zero-filled shortcut round-trips
@@ -774,6 +776,101 @@ sits.
   older than `DISCOVERY_RETRY_AFTER` (45 s) no longer blocks a fresh forward for
   the same destination: the asker asking again means the answer went missing.
 
+#### 1.1.4 Stamps (`Cryptography/Stamps.cpp`, `rnsd_stamps.cpp`)
+
+```
+rnsd  → µR      Transport::set_stamp_requester(rnsdStampRequest)
+µR    → rnsd    request(kind, material, cost)   announce held / path request parked
+rnsd  → worker  job queue (mutex)               searched on the rnsd_stamp task
+worker→ rnsd    RNSD_PORT_STAMP aux Result      on the rnsd task:
+rnsd  → µR        destination_stamp_ready()     + announce it on every interface
+rnsd  → µR        path_request_stamp_ready()    sends the parked request
+rnsd  → slot      link keys ready               linkKickoff / chanKickoff resume
+```
+
+The wire forms and costs are in the README ("Stamps"). This is how the work is
+arranged.
+
+**µR knows the format and checks; it never searches.** `Stamps.cpp` holds the
+cost arithmetic — the fixed-point value (1/256 bit) against upstream's
+authoritative 256-entry mantissa table, which must never be recomputed, only
+copied — the announce extension parse/build, and two resumable searches that run
+a bounded number of attempts per call: `HashSearch` (nonce over a material,
+SHA-256 midstate precomputed over the material's whole blocks) and `KeySearch`
+(X25519 keys, below). It carries its own software SHA-256 so a check never takes
+the hardware lock. Checks happen inline: `Identity::validate_announce` before
+the signature (one hash, cheaper than the Ed25519 verify it can spare),
+`path_request_handler` before the tag dedup, `Link::validate_request` before
+any key is built. Every reader of announce app_data goes through
+`Identity::announce_app_data`, which strips the extension structurally (marker,
+reserved anchor bit, cost within cap) — upstream strips only after validating,
+but a structurally valid extension is never app_data, and the readers must not
+care whether this node enforces. `rnsdAnnounceName` strips too, because
+iface-lora's neighbour table hands it raw off-air bytes.
+
+**Searching is never on the rnsd task.** A stamp is a random search: an
+announce stamp averages a minute, and blocking rnsd for it would stop the
+mesh. µR therefore defers what needs one — `Destination::announce` returns
+`NONE` until its stamp exists; a path request this node originates is parked in
+`_stamped_requests` (one tag per destination per sweep, so the cheapest-first
+interfaces and a `NONE` broadcast share one stamp) — and the embedder's
+requester queues the search. `rnsdStampRequest` answers an announce stamp from
+`secrets.rnsd.stamps.<dest>` when one is stored and still valid, which is every
+announce after the first.
+
+**One worker, two priorities.** `rnsd_stamp` runs path-request and link-key
+searches at the ecosystem's priority (they gate a path or a link someone is
+waiting on, and last about a second) and announce stamps at the IDLE task's
+priority, so an announce stamp uses only cycles nothing else wants. That is
+the one exception to "every RNS task runs at prio 1" (§2). Its consequence:
+during boot, when every task is busy, an announce stamp may wait a minute or
+two before it gets any CPU at all. Urgent jobs pre-empt it between 20 ms
+slices. The worker holds a pm boost while it has work.
+
+**The SHA engine does the hashing for announce and path-request stamps.** On a
+chip with resumable SHA (`SOC_SHA_SUPPORT_RESUME`) the worker drives the
+peripheral through the inline `sha_ll_*` register functions, under
+`esp_sha_acquire_hardware` for batches of 1024 attempts: write the saved
+midstate, fill the tail block, continue, wait. The CPU, not the engine, is the
+bottleneck — the engine finishes a block in a fraction of the time it takes to
+feed it — so the loop is about register traffic: it reads back only the
+digest's first word and the full digest only when that word could be a hit.
+About 165k hashes/s at IDLE priority on an S3, 300k/s in the foreground,
+against about 35k/s for software SHA on a whole core. Two guards: each job
+first compares 64 engine digests with software ones, and every hit is
+re-verified in software; either failing switches to software for good, with a
+warning. A second core searching in software would add a few percent and
+contend for nothing useful, so there is one worker.
+
+**Link-request keys are walked, not drawn.** A link stamp is
+`SHA-256(dest ‖ sig_pub ‖ x25519_pub)`, so the search is over X25519 keys, and a
+fresh scalar multiplication per attempt is ~10 ms. `x25519_walk_*` (added to
+the vendored `donna/ed25519.c`) instead starts at a random clamped scalar `k`
+and steps `k += 8`, adding `8·B` to the Edwards point and converting to the
+Montgomery u-coordinate with one batched inversion per 16 points — a few field
+multiplications per candidate. Adding 8 keeps the scalar clamped; the top bits
+are cleared at the start so it never carries into bit 254. The walk state is
+plain data located at the start of its buffer, never by address alignment: a
+search is copied in and out of job slots, and state found by rounding an
+address up moves when the copy lands at a different alignment. The worker
+recomputes the public key from the found private key before handing it on.
+About 4.5k candidates/s, so the default cost of 12.5 takes about 1.3 s.
+
+**Link keys reach the Link through rnsd, not µR.** `linkKickoff`,
+`chanKickoff` and the CLI probe link ask `rnsdLinkKeys` before they build the
+`Link`; while a key is being searched the slot stays (or goes back) in
+`LST_AWAITING_PATH`, because consumers read any other state as a failure, and
+its path deadline is stretched past the search timeout. The worker's result
+kicks every waiting slot for that destination at once. Each key pair is used
+for one link only — a link id is the hash of its request — so a second link
+to the same destination searches again. The cost comes from the
+destination's retained announce (`Identity::recall_link_cost`); with none
+retained, upstream's 12.5.
+
+**What this node announces as its link cost follows enforcement**
+(`Transport::link_cost()`): 12.5 while enforcing, 0 when not, since a cost
+nobody checks only makes peers grind.
+
 ### 1.2 The rnsd layer (all new on top of µR)
 
 `rnsd` is entirely ours — µR has no concept of it. It adds:
@@ -931,7 +1028,9 @@ clear it is the one the producer is holding. A flat ecosystem makes the 100 Hz
 tick round-robin them in 10 ms slices instead, which is the only arrangement
 where that resolves. Rank is for work that should genuinely starve while the
 device is busy; nothing that carries packets qualifies. The declaration lives
-with the lifecycle contract in `rnsd.h`.
+with the lifecycle contract in `rnsd.h`. The one task that does rank lower is
+the stamp worker while it searches for an announce stamp (§1.1.4): that work
+can wait for spare cycles, and carries nothing.
 
 **Threading rule that governs everything:** µR's Transport/Link/Identity state
 is single-task-owned. Anything that mutates it — `Transport::request_path`,
@@ -1253,6 +1352,9 @@ link_id exists. The link is built on the rnsd task in `linkKickoff`, which:
   the aspect doesn't belong to that hash (e.g. dialing a non-rnsh hash with the
   `"rnsh"` aspect), and fails terminally with `last_error = aspect_mismatch`
   rather than addressing the wrong destination;
+- takes a stamped key pair for the link request (§1.1.4), returning to
+  `awaiting_path` while one is searched for, and failing with
+  `last_error = stamp_failed` when none is found in time;
 - sets the establishment timeout: a caller-supplied `link_timeout_ms` is used
   verbatim (and pushed into µR's own watchdog); otherwise the Link's own
   budget — the next hop's first-hop timeout plus 6 s per hop — plus another 6 s
@@ -1751,7 +1853,10 @@ retained announces, compiled claims — persists as the directory image at
 (§1.1.2), never through µR's filesystem shim. The hashlist and the
 retransmission queue are not persisted; `rnsd persist` remains a no-op stub for
 them. The default identity is `secrets.rnsd.identity`; rnsd does **not**
-auto-create an application identity at boot — that is the app's call.
+auto-create an application identity at boot — that is the app's call. Each
+hosted destination's announce stamp is kept at `secrets.rnsd.stamps.<dest_hex>`
+(§1.1.4): a minute of work on first boot that must not be repeated on every
+boot.
 
 **A relay's address is durable state, because it is in somebody else's table.**
 µR mints a transport identity on `start()` when it has none and writes it to a
@@ -1959,7 +2064,8 @@ ones so they read the same:
 
 Shape 3's trailing ratchet is one client's app_data dialect. The announce's own
 ratchet is a separate field ahead of the signature (§4.2), logged on its own —
-it never appears in app_data, so no shape here looks for one in front.
+it never appears in app_data, so no shape here looks for one in front. Inbound
+app_data arrives here with any stamp extension already stripped (§1.1.4).
 
 The `mp=` rendering uses `mpDecode()`, a self-contained bounded msgpack
 pretty-printer (recursion depth ≤ 8, output truncated at 800 chars, covers
@@ -1970,8 +2076,13 @@ written record of the app_data dialects, hence its place here.
 
 ## 12. Testing
 
-**Host-side, no device:** this straddle carries no host test of its own. The one
-that exercises rnsd's table shapes lives in [netgraph](../netgraph) —
+**Host-side, no device:** `make -C esp-idf/test` builds and runs the stamp tests
+(§1.1.4) — stamp values and cost checks, a stamp and a link-request key made by
+a stock node, the announce extension, both searches, and the key walk against
+fresh scalar multiplications and relocated between buffers of different
+alignment. The expected values come from upstream's `RNS/Stamps.py`, so a pass
+is agreement with stock nodes. The test that exercises rnsd's table shapes
+lives in [netgraph](../netgraph) —
 `make -C ../netgraph/esp-idf/test` — because what it tests is the record built
 over those tables. It compiles against the *real* `rnsd.h` and the real
 `MsgPack.h` from this straddle, so a change to either shape breaks it: treat a

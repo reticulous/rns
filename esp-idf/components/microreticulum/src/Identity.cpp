@@ -251,9 +251,44 @@ Recall last heard app_data for a destination hash.
 	}
 	Packet announce(Bytes(raw, n));
 	if (!announce.unpack()) return {Bytes::NONE};
-	const size_t prefix = announce_app_data_offset(announce);
-	if (announce.data().size() <= prefix) return {Bytes::NONE};
-	return announce.data().mid(prefix);
+	return announce_app_data(announce);
+}
+
+/* Spangap fork: app_data as the announcing application wrote it — the stamp
+ * extension removed whenever it is structurally there, whether or not this node
+ * checked the stamp, so readers see the same bytes either way. */
+/*static*/ Bytes Identity::strip_announce_ext(const Bytes& app_data) {
+	Cryptography::Stamps::AnnounceExt ext;
+	if (!Cryptography::Stamps::parse_announce_ext(app_data.data(), app_data.size(), ext)) return app_data;
+	size_t n = app_data.size() - Cryptography::Stamps::ANNOUNCE_EXT_LEN;
+	if (n == 0) return {Bytes::NONE};
+	return app_data.left(n);
+}
+
+/*static*/ Bytes Identity::announce_app_data(const Packet& packet) {
+	const size_t prefix = announce_app_data_offset(packet);
+	if (packet.data().size() <= prefix) return {Bytes::NONE};
+	return strip_announce_ext(packet.data().mid(prefix));
+}
+
+/*static*/ bool Identity::announce_ext(const Packet& packet, Cryptography::Stamps::AnnounceExt& ext) {
+	const size_t prefix = announce_app_data_offset(packet);
+	if (packet.data().size() <= prefix) return false;
+	return Cryptography::Stamps::parse_announce_ext(packet.data().data() + prefix, packet.data().size() - prefix, ext);
+}
+
+/* The link-request cost a destination announced, from its retained announce;
+ * -1 when there is none, or it carried no extension. */
+/*static*/ double Identity::recall_link_cost(const Bytes& destination_hash) {
+	if (destination_hash.size() != Type::Reticulum::TRUNCATED_HASHLENGTH/8) return -1;
+	uint8_t raw[Type::Reticulum::MTU];
+	size_t n = rdirCopyBlob(destination_hash.data(), raw, sizeof(raw));
+	if (n == 0) return -1;
+	Packet announce(Bytes(raw, n));
+	if (!announce.unpack()) return -1;
+	Cryptography::Stamps::AnnounceExt ext;
+	if (!announce_ext(announce, ext)) return -1;
+	return Cryptography::Stamps::cost_of(ext.lr_cost_fp);
 }
 
 /*static*/ Bytes Identity::announce_ratchet(const Packet& packet) {
@@ -329,6 +364,26 @@ Recall the ratchet a destination last announced.
 				app_data = packet.data().mid(app_off);
 			}
 			//TRACEF("Identity::validate_announce: app_data:         %s", app_data.toHex().c_str());
+
+			/* Spangap fork: stamp before signature — one hash, where the
+			 * Ed25519 verify it can spare costs far more, and an unstamped
+			 * announce is dropped by every stock node anyway. */
+			if (Transport::stamps_enforce()) {
+				Cryptography::Stamps::AnnounceExt ext;
+				if (!Cryptography::Stamps::parse_announce_ext(app_data.data(), app_data.size(), ext)) {
+					Transport::count_stamp_reject();
+					VERBOSEF("Announce for %s carries no stamp, ignored", destination_hash.toHex().c_str());
+					return false;
+				}
+				Bytes material = destination_hash + public_key + name_hash;
+				if (!Cryptography::Stamps::valid(material.data(), material.size(), ext.stamp, Cryptography::Stamps::STAMP_LEN,
+				                                 Cryptography::Stamps::cost_fp(Cryptography::Stamps::DESTINATION_COST))) {
+					Transport::count_stamp_reject();
+					VERBOSEF("Announce for %s has insufficient stamp value %.2f, ignored", destination_hash.toHex().c_str(),
+					       Cryptography::Stamps::cost_of(Cryptography::Stamps::value(material.data(), material.size(), ext.stamp, Cryptography::Stamps::STAMP_LEN)));
+					return false;
+				}
+			}
 
 			Bytes signed_data;
 			signed_data << packet.destination_hash() << public_key << name_hash

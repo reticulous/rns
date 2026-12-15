@@ -25,6 +25,7 @@
 #include "Cryptography/HKDF.h"
 #include "Cryptography/Token.h"
 #include "Cryptography/Random.h"
+#include "Cryptography/Stamps.h"
 #include "Utilities/OS.h"
 
 #define MSGPACK_DEBUGLOG_ENABLE 0
@@ -46,7 +47,7 @@ static constexpr double RTT_SEND_ALLOWANCE = 0.02;   /* s */
 /*static*/ std::set<link_mode> Link::ENABLED_MODES = {MODE_AES256_CBC};
 /*static*/ link_mode Link::MODE_DEFAULT = MODE_AES256_CBC;
 
-Link::Link(const Destination& destination /*= {Type::NONE}*/, Callbacks::established established_callback /*= nullptr*/, Callbacks::closed closed_callback /*= nullptr*/, const Destination& owner /*= {Type::NONE}*/, const Bytes& peer_pub_bytes /*= {Bytes::NONE}*/, const Bytes& peer_sig_pub_bytes /*= {Bytes::NONE}*/, link_mode mode /*= MODE_DEFAULT*/) :
+Link::Link(const Destination& destination /*= {Type::NONE}*/, Callbacks::established established_callback /*= nullptr*/, Callbacks::closed closed_callback /*= nullptr*/, const Destination& owner /*= {Type::NONE}*/, const Bytes& peer_pub_bytes /*= {Bytes::NONE}*/, const Bytes& peer_sig_pub_bytes /*= {Bytes::NONE}*/, link_mode mode /*= MODE_DEFAULT*/, const Bytes& prv_bytes /*= {Bytes::NONE}*/, const Bytes& sig_prv_bytes /*= {Bytes::NONE}*/) :
 	_object(new LinkData(destination))
 {
 	assert(_object);
@@ -79,8 +80,15 @@ Link::Link(const Destination& destination /*= {Type::NONE}*/, Callbacks::establi
 		 * hops_to() call. */
 		_object->_establishment_timeout += Type::Link::ESTABLISHMENT_TIMEOUT_PER_HOP
 			* std::max((uint8_t)1, _object->_expected_hops);
-		_object->_prv     = Cryptography::X25519PrivateKey::generate();
-		_object->_sig_prv = Cryptography::Ed25519PrivateKey::generate();
+		/* Keys the embedder searched for so the request carries a stamp. */
+		if (prv_bytes && sig_prv_bytes) {
+			_object->_prv     = Cryptography::X25519PrivateKey::from_private_bytes(prv_bytes);
+			_object->_sig_prv = Cryptography::Ed25519PrivateKey::from_private_bytes(sig_prv_bytes);
+		}
+		else {
+			_object->_prv     = Cryptography::X25519PrivateKey::generate();
+			_object->_sig_prv = Cryptography::Ed25519PrivateKey::generate();
+		}
 	}
 
 	_object->_pub           = _object->_prv->public_key();
@@ -203,6 +211,19 @@ Link::Link(const Destination& destination /*= {Type::NONE}*/, Callbacks::establi
 /*static*/ Link Link::validate_request( const Destination& owner, const Bytes& data, const Packet& packet) {
 	if (data.size() == ECPUBSIZE || data.size() == ECPUBSIZE + LINK_MTU_SIZE) {
 		try {
+			/* Spangap fork: a link request's stamp is its X25519 key, hashed with
+			 * our destination and the requester's Ed25519 key. Checked before a
+			 * Link is built, so a request that fails costs one hash. */
+			if (Transport::stamps_enforce()) {
+				uint32_t cost = Stamps::cost_fp(Transport::link_cost(), Stamps::LINK_COST_CAP);
+				Bytes material = owner.hash() + data.mid(ECPUBSIZE/2, ECPUBSIZE/2);
+				if (!Stamps::valid(material.data(), material.size(), data.data(), ECPUBSIZE/2, cost)) {
+					Transport::count_stamp_reject();
+					DEBUGF("Link request for %s with insufficient stamp value %.2f, ignored", owner.hash().toHex().c_str(),
+					       Stamps::cost_of(Stamps::value(material.data(), material.size(), data.data(), ECPUBSIZE/2)));
+					return {Type::NONE};
+				}
+			}
 			Link link({Type::NONE}, nullptr, nullptr, owner, data.left(ECPUBSIZE/2), data.mid(ECPUBSIZE/2, ECPUBSIZE/2));
 			link.set_link_id(packet);
 

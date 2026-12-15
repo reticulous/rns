@@ -23,6 +23,7 @@
 
 #include "spangap.h"
 #include "mem.h"
+#include "Cryptography/Stamps.h"
 
 #include <cstdio>
 #include <cstring>
@@ -161,6 +162,11 @@ void rnsdAnnounceName(const uint8_t* p, size_t n, char* out, size_t outsz) {
     if (!out || !outsz) return;
     out[0] = '\0';
     if (!p || !n) return;
+    /* Callers may hand raw off-air app_data (iface-lora's neighbour table), so
+     * a stamp extension is stripped here as Identity::announce_app_data does. */
+    RNS::Cryptography::Stamps::AnnounceExt ext;
+    if (RNS::Cryptography::Stamps::parse_announce_ext(p, n, ext)) n -= RNS::Cryptography::Stamps::ANNOUNCE_EXT_LEN;
+    if (!n) return;
 
     auto plausible = [&](size_t off, size_t len) {
         if (off >= n || !len) return false;

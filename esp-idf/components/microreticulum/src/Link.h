@@ -160,7 +160,11 @@ namespace RNS {
 		Link(const Link& link) : _object(link._object) {
 			MEM("Link object copy created");
 		}
-		Link(const Destination& destination = {Type::NONE}, Callbacks::established established_callback = nullptr, Callbacks::closed closed_callback = nullptr, const Destination& owner = {Type::NONE}, const Bytes& peer_pub_bytes = {Bytes::NONE}, const Bytes& peer_sig_pub_bytes = {Bytes::NONE}, RNS::Type::Link::link_mode mode = MODE_DEFAULT);
+		Link(const Destination& destination = {Type::NONE}, Callbacks::established established_callback = nullptr, Callbacks::closed closed_callback = nullptr, const Destination& owner = {Type::NONE}, const Bytes& peer_pub_bytes = {Bytes::NONE}, const Bytes& peer_sig_pub_bytes = {Bytes::NONE}, RNS::Type::Link::link_mode mode = MODE_DEFAULT, const Bytes& prv_bytes = {Bytes::NONE}, const Bytes& sig_prv_bytes = {Bytes::NONE});
+		/* An outbound link with pre-made keys — a stamped X25519 key and the
+		 * Ed25519 key the stamp was made with (rns/INTERNALS.md §1.1.4). */
+		Link(const Destination& destination, const Bytes& prv_bytes, const Bytes& sig_prv_bytes) :
+			Link(destination, nullptr, nullptr, {Type::NONE}, {Bytes::NONE}, {Bytes::NONE}, MODE_DEFAULT, prv_bytes, sig_prv_bytes) {}
 		//Link(const Destination& destination = {Type::NONE}, Callbacks::established established_callback = nullptr, Callbacks::closed closed_callback = nullptr, const Destination& owner = {Type::NONE}, const Bytes& peer_pub_bytes = {Bytes::NONE}, const Bytes& peer_sig_pub_bytes = {Bytes::NONE}, RNS::Type::Link::link_mode mode = MODE_DEFAULT);
 		virtual ~Link(){
 			MEM("Link object destroyed");

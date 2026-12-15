@@ -34,3 +34,7 @@ staging/
 
 # Build artifacts (spangap-generated)
 esp-idf/build/
+
+# Host test build output
+esp-idf/test/stamps_test
+esp-idf/test/*.o

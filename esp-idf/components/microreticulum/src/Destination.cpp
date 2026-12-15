@@ -295,6 +295,25 @@ Packet Destination::announce(const Bytes& app_data, bool path_response, const In
 				new_app_data = _object->_default_app_data;
 			}
 
+			/* Spangap fork: the stamp extension goes after app_data and inside
+			 * the signature. With no stamp yet the announce is held rather than
+			 * sent bare — stock nodes would only drop it — and the request
+			 * starts the search; the embedder announces again when it lands. */
+			if (Transport::stamps_generate()) {
+				if (_object->_stamp.size() != Cryptography::Stamps::STAMP_LEN) {
+					Bytes stamp = Transport::request_destination_stamp(*this);
+					if (stamp.size() != Cryptography::Stamps::STAMP_LEN) {
+						DEBUGF("Announce for %s held until its stamp is ready", _object->_hash.toHex().c_str());
+						return {Type::NONE};
+					}
+					_object->_stamp = stamp;
+				}
+				uint8_t ext[Cryptography::Stamps::ANNOUNCE_EXT_LEN];
+				Cryptography::Stamps::build_announce_ext(_object->_stamp.data(),
+					Cryptography::Stamps::cost_fp(Transport::link_cost(), Cryptography::Stamps::LINK_COST_CAP), ext);
+				new_app_data.append(ext, sizeof(ext));
+			}
+
 			/* Rotation is driven from here, as upstream does it: the interval
 			 * gate means a burst of per-interface announces airs one ratchet,
 			 * and a destination that never announces never rotates — nobody

@@ -41,6 +41,11 @@ contains:
 | `ed25519-randombytes-custom.h` | **New, this fork** — RNG hook routed through spangap-core's DRBG (`randomBytes`) | Apache-2.0 |
 | `x25519-license.txt` | Attribution carried alongside `x25519.c` | — |
 
+`ed25519.{c,h}` carry one addition of this fork, at the end of each file:
+`x25519_walk_start`/`x25519_walk_next`, consecutive X25519 public keys for the
+link-request stamp search (Apache-2.0). It lives in donna's own translation
+unit because it needs donna's internal point arithmetic and base-point table.
+
 Compile-time defines applied to donna: `ED25519_CUSTOMHASH`,
 `ED25519_CUSTOMRANDOM`, `ED25519_FORCE_32BIT`, `ED25519_NO_INLINE_ASM`.
 GCC false-positive `-Wno-stringop-overread` suppressed for `x25519.c`.
@@ -84,6 +89,8 @@ context) describing the local change. Summary:
 | `src/Persistence/DestinationEntry.cpp` | `WARNINGF` log demoted on the path-table hot path (`decode()` runs on every `_new_path_table.get(...)` — hundreds of times per second when Transport iterates paths during Link maintenance). |
 | `src/Link.{cpp,h}`, `src/Packet.h`, `src/Type.h` | Selected post-pin upstream improvements backported from `attermann/microReticulum` `032c751` (0.5.0 era): initiator-side per-hop establishment-timeout grace (upstream commit `35bb40e`, contributed by @ronandi) so a multi-hop link doesn't time out mid-establishment; per-packet link signal-quality capture (`Link::rssi()/snr()/q()`, fed from new `Packet` rssi/snr/q accessors that default to `Type::NaN` — dormant until an interface populates them); and snapshot-before-cancel iteration over the resource sets in `Link::link_closed()` and the RESOURCE/HMU/PRF branches of `Link::receive()` (a concluding callback can erase mid-iteration). `Type.h` gains the `NaN`/`isNan` helpers the capture's availability check needs. |
 | `src/Resource.{h,cpp}`, `src/ResourceData.h` | Resource transfer engine implemented; the algorithm ancestry is `ratspeak/microReticulum` (© ratspeak, Apache-2.0), adapted to this fork's APIs and corrected to upstream Reticulum's proof/hash wire format where the two diverge. Upstream's attermann-shaped `Resource`/`ResourceData`/`ResourceAdvertisement` API surface is preserved. In-file attribution carried in `Resource.h`. RESOURCE_REQ packet-hash dedupe (`_req_hashlist` / `has_request_hash`/`note_request_hash`) backported from `032c751` so a retransmitted request no longer resends the whole part window; upstream keeps the list unbounded, this fork bounds it (retransmits only ever arrive within a few RTTs). |
+| `src/Cryptography/Stamps.{h,cpp}` | **New, this fork** — Reticulum's announce, path-request and link-request stamps: cost arithmetic against upstream's mantissa table (copied verbatim from `RNS/Stamps.py`), the announce extension, and resumable stamp and key searches over a self-contained SHA-256. See `rns/INTERNALS.md` §1.1.4. |
+| `src/Identity.{h,cpp}`, `src/Destination.{h,cpp}`, `src/Link.{h,cpp}`, `src/Transport.{h,cpp}` | Stamps wired in: announce validation and app_data stripping, the stamp on our own announces, stamped and relayed path-request extensions, link-request enforcement and pre-made initiator keys, and the requester hook through which the embedder runs the searches. |
 
 ---
 

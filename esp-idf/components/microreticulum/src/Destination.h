@@ -257,6 +257,13 @@ namespace RNS {
 		/* The public half we are currently advertising, or empty. */
 		Bytes latest_ratchet() const;
 
+		/* The announce stamp: what it covers never changes for a destination,
+		 * so one is made once and set here for good. Setting it drops cached
+		 * path responses, which were built without it. */
+		inline Bytes stamp_material() const { assert(_object); return _object->_hash + _object->_identity.get_public_key() + _object->_name_hash; }
+		inline const Bytes& stamp() const { assert(_object); return _object->_stamp; }
+		inline void stamp(const Bytes& stamp) { assert(_object); _object->_stamp = stamp; _object->_path_responses.clear(); }
+
 		// CBA
 		bool has_link(const Link& link);
 		void remove_link(const Link& link);
@@ -324,6 +331,8 @@ namespace RNS {
 			std::vector<Bytes> _ratchets;
 			double _latest_ratchet_time = 0;
 			std::function<void(const std::vector<Bytes>&, double)> _ratchet_persist;
+
+			Bytes _stamp;
 
 			// CBA TODO when is _default_app_data a "callable"?
 			Bytes _default_app_data;

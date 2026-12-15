@@ -94,3 +94,6 @@ settings:
       - section: "Path table"
       - integer: { label: "Capacity", key: "s.rnsd.path.max", min: 64, max: 512 }
       - integer: { label: "TTL", unit: "s", key: "s.rnsd.path.ttl", min: 3600, max: 604800 }
+      - section: "Stamps"
+      - switch: { label: "Stamp outbound", key: "s.rnsd.stamps.generate", default: 1 }
+      - switch: { label: "Require stamps inbound", key: "s.rnsd.stamps.enforce", default: 1 }

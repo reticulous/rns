@@ -20,6 +20,7 @@
 #include "Utilities/Memory.h"
 #include "Persistence/DestinationEntry.h"
 #include "Directory.h"
+#include "Cryptography/Stamps.h"
 
 #include <map>
 #include <vector>
@@ -447,10 +448,30 @@ namespace RNS {
 		static void mark_alive(const Bytes& destination_hash);
 		static bool expire_path(const Bytes& destination_hash);
 		//static void request_path(const Bytes& destination_hash, const Interface& on_interface = {Type::NONE}, const Bytes& tag = {}, bool recursive = false);
-		static void request_path(const Bytes& destination_hash, const Interface& on_interface, const Bytes& tag = {}, bool recursive = false);
+		static void request_path(const Bytes& destination_hash, const Interface& on_interface, const Bytes& tag = {}, bool recursive = false, const Bytes& ext = {});
 		static void request_path(const Bytes& destination_hash);
 		static void path_request_handler(const Bytes& data, const Packet& packet);
-		static void path_request(const Bytes& destination_hash, bool is_from_local_client, const Interface& attached_interface, const Bytes& requestor_transport_id = {}, const Bytes& tag = {});
+		static void path_request(const Bytes& destination_hash, bool is_from_local_client, const Interface& attached_interface, const Bytes& requestor_transport_id = {}, const Bytes& tag = {}, const Bytes& ext = {});
+
+		/* Stamps (rns/INTERNALS.md §1.1.4). Transport checks stamps inline but
+		 * never searches for one: it asks the embedder's requester, which
+		 * returns a stamp it already holds or starts a search and returns
+		 * empty, then delivers the result through destination_stamp_ready() /
+		 * path_request_stamp_ready() on this task. Link-request keys are the
+		 * embedder's to make before it builds the Link. */
+		enum StampKind : uint8_t { STAMP_DESTINATION = 0, STAMP_PATH_REQUEST = 1 };
+		using stamp_requester_fn = Bytes (*)(StampKind kind, const Bytes& material, double cost);
+		static inline void set_stamp_requester(stamp_requester_fn fn) { _stamp_requester = fn; }
+		static inline bool stamps_generate() { return _stamps_generate; }
+		static inline void stamps_generate(bool value) { _stamps_generate = value; }
+		static inline bool stamps_enforce() { return _stamps_enforce; }
+		static inline void stamps_enforce(bool value) { _stamps_enforce = value; }
+		static double link_cost();
+		static Bytes request_destination_stamp(const Destination& destination);
+		static void destination_stamp_ready(const Bytes& destination_hash, const Bytes& stamp);
+		static void path_request_stamp_ready(const Bytes& material, const Bytes& stamp);
+		static inline uint32_t stamp_rejects() { return _stamp_rejects; }
+		static inline void count_stamp_reject() { _stamp_rejects++; }
 
 		/* Gateway distance — how many hops the embedder says this node, or a
 		 * node known by its transport id, is from a way out of the community.
@@ -475,6 +496,8 @@ namespace RNS {
 			uint8_t tag[Type::Reticulum::DESTINATION_LENGTH];
 			uint8_t iface[Type::Reticulum::DESTINATION_LENGTH];
 			uint8_t asker[Type::Reticulum::DESTINATION_LENGTH];
+			uint8_t ext[Cryptography::Stamps::PR_EXT_LEN];
+			bool    have_ext;
 			bool    have_asker;
 			double  due;
 			uint8_t tag_len;
@@ -482,7 +505,7 @@ namespace RNS {
 		};
 		static void repeat_schedule(const Bytes& destination_hash, const Bytes& tag,
 		                            const Interface& on_interface, double delay,
-		                            const Bytes& asker);
+		                            const Bytes& asker, const Bytes& ext);
 		static void repeat_heard(const Bytes& destination_hash, const Bytes& tag,
 		                         const Bytes& sender_transport_id);
 		static void repeats_cancel(const Bytes& destination_hash, const char* why);
@@ -731,6 +754,29 @@ namespace RNS {
 		static uint32_t _ap_path_time;
 		static uint32_t _custody_path_time;
 		static PathEscalation _path_escalations[PATH_ESCALATIONS_MAX];
+		static constexpr uint8_t STAMPED_REQUESTS_MAX = 8;
+		static constexpr uint8_t STAMPED_REQUEST_IFACES = 8;
+		/* A path request of our own waiting for its stamp, with the interfaces
+		 * it was asked on (`any_iface` = broadcast). Kept for two seconds once
+		 * stamped, so a sweep's later interfaces reuse tag and stamp. */
+		struct StampedRequest {
+			uint8_t dest[Type::Reticulum::DESTINATION_LENGTH];
+			uint8_t tag[Type::Reticulum::DESTINATION_LENGTH];
+			uint8_t stamp[Cryptography::Stamps::STAMP_LEN];
+			uint8_t ifaces[STAMPED_REQUEST_IFACES][Type::Reticulum::DESTINATION_LENGTH];
+			uint8_t n_ifaces;
+			bool    any_iface;
+			bool    stamped;
+			bool    used;
+			double  created;
+		};
+		static StampedRequest _stamped_requests[STAMPED_REQUESTS_MAX];
+		static void request_path_emit(const Bytes& destination_hash, const Interface& on_interface, const Bytes& tag, bool recursive, const Bytes& ext, bool own);
+		static bool request_path_stamped(const Bytes& destination_hash, const Interface& on_interface);
+		static stamp_requester_fn _stamp_requester;
+		static bool _stamps_generate;
+		static bool _stamps_enforce;
+		static uint32_t _stamp_rejects;
 		static uint32_t _path_escalate_time;    /* s.rnsd.path.escalate_s */
 		static uint32_t _path_cheap_bitrate;    /* s.rnsd.path.cheap_bps  */
 		static uint32_t _roaming_path_time;

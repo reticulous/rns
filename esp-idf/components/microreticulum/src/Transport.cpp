@@ -174,6 +174,11 @@ using namespace RNS::Persistence;
 /*static*/ uint32_t Transport::_ap_path_time		= Type::Transport::AP_PATH_TIME;
 /*static*/ uint32_t Transport::_custody_path_time	= 86400;   /* s.rnsd.path.ttl_custody */
 /*static*/ Transport::PathEscalation Transport::_path_escalations[Transport::PATH_ESCALATIONS_MAX] = {};
+/*static*/ Transport::StampedRequest Transport::_stamped_requests[Transport::STAMPED_REQUESTS_MAX] = {};
+/*static*/ Transport::stamp_requester_fn Transport::_stamp_requester = nullptr;
+/*static*/ bool Transport::_stamps_generate = true;
+/*static*/ bool Transport::_stamps_enforce = true;
+/*static*/ uint32_t Transport::_stamp_rejects = 0;
 /*static*/ uint32_t Transport::_path_escalate_time	= 3;       /* s.rnsd.path.escalate_s */
 /*static*/ uint32_t Transport::_path_cheap_bitrate	= 50000;   /* s.rnsd.path.cheap_bps  */
 /*static*/ uint32_t Transport::_roaming_path_time	= Type::Transport::ROAMING_PATH_TIME;
@@ -2800,8 +2805,7 @@ static Bytes route_trailer_strip(Bytes& raw) {
 								announce_identity.load_public_key(announce_data.left(Type::Identity::KEYSIZE/8));
 								announce_name_hash = announce_data.mid(Type::Identity::KEYSIZE/8, Type::Identity::NAME_HASH_LENGTH/8);
 								announce_ratchet   = Identity::announce_ratchet(packet);
-								if (announce_data.size() > announce_prefix)
-									announce_app_data = announce_data.mid(announce_prefix);
+								announce_app_data  = Identity::announce_app_data(packet);
 							}
 							for (auto& handler : _announce_handlers) {
 								TRACE("Transport::inbound: Checking filter of announce handler...");
@@ -3849,7 +3853,7 @@ will announce it.
 :param on_interface: If specified, the path request will only be sent on this interface. In normal use, Reticulum handles this automatically, and this parameter should not be used.
 */
 ///*static*/ void Transport::request_path(const Bytes& destination_hash, const Interface& on_interface /*= {Type::NONE}*/, const Bytes& tag /*= {}*/, bool recursive /*= false*/) {
-/*static*/ void Transport::request_path(const Bytes& destination_hash, const Interface& on_interface, const Bytes& tag /*= {}*/, bool recursive /*= false*/) {
+/*static*/ void Transport::request_path(const Bytes& destination_hash, const Interface& on_interface, const Bytes& tag /*= {}*/, bool recursive /*= false*/, const Bytes& ext /*= {}*/) {
 	// No echo on point-to-point links: don't ask a single-peer link
 	// (TCP, switched LAN) for a path to a destination we already learned via
 	// that very link — its one peer is exactly who told us. Genuine discovery
@@ -3864,17 +3868,148 @@ will announce it.
 		}
 	}
 
-	Bytes request_tag;
+	/* No tag: our own question. It is stamped, which takes the embedder's
+	 * worker a moment, so it is parked and sent when the stamp lands. */
 	if (!tag) {
-		request_tag = Identity::get_random_hash();
-	}
-	else {
-		request_tag = tag;
+		if (_stamps_generate && _stamp_requester && _identity && request_path_stamped(destination_hash, on_interface)) return;
+		request_path_emit(destination_hash, on_interface, Identity::get_random_hash(), recursive, {}, true);
+		return;
 	}
 
+	/* A tag: somebody else's question carried on. Their stamp covers their
+	 * destination and tag only, so it goes on unchanged; with none, the request
+	 * goes on marked as relayed-unstamped, as upstream marks it. */
+	Bytes request_ext = ext;
+	if (request_ext.size() != Cryptography::Stamps::PR_EXT_LEN) {
+		request_ext = {Bytes::NONE};
+		if (_stamps_generate && _identity) {
+			uint8_t relayed[Cryptography::Stamps::PR_EXT_LEN] = {Cryptography::Stamps::EXT_MARKER, Cryptography::Stamps::PR_EXT_RELAYED};
+			request_ext = Bytes(relayed, sizeof(relayed));
+		}
+	}
+	request_path_emit(destination_hash, on_interface, tag, recursive, request_ext, false);
+}
+
+/* One stamped question per destination at a time. Callers ask interface by
+ * interface (cheapest-first discovery, the link sweep), so every ask while the
+ * stamp is being made — and for two seconds after — joins the same entry and
+ * goes out under the same tag and stamp, as upstream's single broadcast would.
+ * A later ask gets a fresh tag: receivers drop a tag they have seen. */
+/*static*/ bool Transport::request_path_stamped(const Bytes& destination_hash, const Interface& on_interface) {
+	if (destination_hash.size() != Type::Reticulum::DESTINATION_LENGTH) return false;
+	const double now = OS::time();
+	StampedRequest* hit = nullptr;
+	StampedRequest* slot = nullptr;
+	StampedRequest* oldest = nullptr;
+	for (uint8_t i = 0; i < STAMPED_REQUESTS_MAX; i++) {
+		StampedRequest& r = _stamped_requests[i];
+		if (r.used && now - r.created > Cryptography::Stamps::PR_STAMP_TIMEOUT + 5.0) r.used = false;
+		if (!r.used) { if (!slot) slot = &r; continue; }
+		if (!oldest || r.created < oldest->created) oldest = &r;
+		if (memcmp(r.dest, destination_hash.data(), Type::Reticulum::DESTINATION_LENGTH) != 0) continue;
+		if (r.stamped && now - r.created > 2.0) continue;
+		if (!hit || r.created > hit->created) hit = &r;
+	}
+
+	if (hit && hit->stamped) {
+		uint8_t ext[Cryptography::Stamps::PR_EXT_LEN] = {Cryptography::Stamps::EXT_MARKER, Cryptography::Stamps::PR_EXT_STAMPED};
+		memcpy(ext + Cryptography::Stamps::EXT_HEADER_LEN, hit->stamp, Cryptography::Stamps::STAMP_LEN);
+		request_path_emit(destination_hash, on_interface, Bytes(hit->tag, Type::Reticulum::DESTINATION_LENGTH), false, Bytes(ext, sizeof(ext)), true);
+		return true;
+	}
+
+	bool fresh = false;
+	if (!hit) {
+		hit = slot ? slot : oldest;
+		if (!hit) return false;
+		memset(hit, 0, sizeof(*hit));
+		memcpy(hit->dest, destination_hash.data(), Type::Reticulum::DESTINATION_LENGTH);
+		Bytes tag = Identity::get_random_hash();
+		memcpy(hit->tag, tag.data(), Type::Reticulum::DESTINATION_LENGTH);
+		hit->created = now;
+		hit->used = true;
+		fresh = true;
+	}
+
+	if (!on_interface) hit->any_iface = true;
+	else if (!hit->any_iface) {
+		Bytes ih = on_interface.get_hash();
+		bool have = false;
+		for (uint8_t j = 0; j < hit->n_ifaces; j++)
+			if (memcmp(hit->ifaces[j], ih.data(), Type::Reticulum::DESTINATION_LENGTH) == 0) have = true;
+		if (!have) {
+			if (hit->n_ifaces < STAMPED_REQUEST_IFACES) memcpy(hit->ifaces[hit->n_ifaces++], ih.data(), Type::Reticulum::DESTINATION_LENGTH);
+			else hit->any_iface = true;
+		}
+	}
+	_path_requests[destination_hash] = now;
+
+	if (fresh) {
+		Bytes material = destination_hash + Bytes(hit->tag, Type::Reticulum::DESTINATION_LENGTH);
+		DBGF_DEMOTE("path request %s: stamping", destination_hash.toHex().c_str());
+		Bytes stamp = _stamp_requester(STAMP_PATH_REQUEST, material, Cryptography::Stamps::PR_VALUE);
+		if (stamp.size() == Cryptography::Stamps::STAMP_LEN) path_request_stamp_ready(material, stamp);
+	}
+	return true;
+}
+
+/*static*/ void Transport::path_request_stamp_ready(const Bytes& material, const Bytes& stamp) {
+	if (material.size() != 2 * Type::Reticulum::DESTINATION_LENGTH) return;
+	for (uint8_t i = 0; i < STAMPED_REQUESTS_MAX; i++) {
+		StampedRequest& r = _stamped_requests[i];
+		if (!r.used || r.stamped) continue;
+		if (memcmp(r.dest, material.data(), Type::Reticulum::DESTINATION_LENGTH) != 0) continue;
+		if (memcmp(r.tag, material.data() + Type::Reticulum::DESTINATION_LENGTH, Type::Reticulum::DESTINATION_LENGTH) != 0) continue;
+		Bytes destination_hash(r.dest, Type::Reticulum::DESTINATION_LENGTH);
+		if (stamp.size() != Cryptography::Stamps::STAMP_LEN) {
+			DEBUGF("path request %s: no stamp could be made, not sent", destination_hash.toHex().c_str());
+			r.used = false;
+			continue;
+		}
+		memcpy(r.stamp, stamp.data(), Cryptography::Stamps::STAMP_LEN);
+		r.stamped = true;
+		r.created = OS::time();
+		uint8_t ext[Cryptography::Stamps::PR_EXT_LEN] = {Cryptography::Stamps::EXT_MARKER, Cryptography::Stamps::PR_EXT_STAMPED};
+		memcpy(ext + Cryptography::Stamps::EXT_HEADER_LEN, r.stamp, Cryptography::Stamps::STAMP_LEN);
+		Bytes ext_bytes(ext, sizeof(ext));
+		Bytes tag(r.tag, Type::Reticulum::DESTINATION_LENGTH);
+		if (r.any_iface) request_path_emit(destination_hash, {Type::NONE}, tag, false, ext_bytes, true);
+		else {
+			for (uint8_t j = 0; j < r.n_ifaces; j++) {
+				Interface on_interface = find_interface_from_hash_prefix(r.ifaces[j]);
+				if (on_interface) request_path_emit(destination_hash, on_interface, tag, false, ext_bytes, true);
+			}
+		}
+		r.n_ifaces = 0;
+		r.any_iface = false;
+	}
+}
+
+/* The link-request cost we announce and require: a cost nobody checks would
+ * only make peers grind. */
+/*static*/ double Transport::link_cost() {
+	return _stamps_enforce ? Cryptography::Stamps::LR_COST : 0.0;
+}
+
+/*static*/ Bytes Transport::request_destination_stamp(const Destination& destination) {
+	if (!_stamp_requester) return {Bytes::NONE};
+	return _stamp_requester(STAMP_DESTINATION, destination.stamp_material(), Cryptography::Stamps::DESTINATION_COST);
+}
+
+/*static*/ void Transport::destination_stamp_ready(const Bytes& destination_hash, const Bytes& stamp) {
+	auto iter = _destinations.find(destination_hash);
+	if (iter == _destinations.end()) return;
+	iter->second.stamp(stamp);
+}
+
+/* dst ‖ transport_id ‖ tag ‖ [ext]. The transport id goes in whether or not
+ * this node relays — a stamped request is only read as stamped at its full
+ * 64 bytes. */
+/*static*/ void Transport::request_path_emit(const Bytes& destination_hash, const Interface& on_interface, const Bytes& request_tag, bool recursive, const Bytes& ext, bool own) {
 	Bytes path_request_data;
-	if (Reticulum::transport_enabled()) {
+	if (_identity) {
 		path_request_data = destination_hash + _identity.hash() + request_tag;
+		if (ext.size() == Cryptography::Stamps::PR_EXT_LEN) path_request_data += ext;
 	}
 	else {
 		path_request_data = destination_hash + request_tag;
@@ -3924,7 +4059,7 @@ will announce it.
 	packet.send();
 	/* Only a question this node asked (it made the tag) marks the answer as
 	 * requested; one carried on for somebody else is the discovery table's. */
-	if (!tag) _path_requests[destination_hash] = OS::time();
+	if (own) _path_requests[destination_hash] = OS::time();
 }
 
 /* Spangap deviation: cheapest-first discovery, with escalation.
@@ -4111,7 +4246,7 @@ static inline bool announce_rec_timed(const Transport::AnnounceRec& r) {
 
 /*static*/ void Transport::repeat_schedule(const Bytes& destination_hash, const Bytes& tag,
                                            const Interface& on_interface, double delay,
-                                           const Bytes& asker) {
+                                           const Bytes& asker, const Bytes& ext) {
 	if (destination_hash.size() != Type::Reticulum::DESTINATION_LENGTH || !on_interface) return;
 	Bytes ih = on_interface.get_hash();
 	if (ih.size() < Type::Reticulum::DESTINATION_LENGTH) return;
@@ -4138,6 +4273,10 @@ static inline bool announce_rec_timed(const Transport::AnnounceRec& r) {
 	if (asker.size() >= Type::Reticulum::DESTINATION_LENGTH) {
 		memcpy(slot->asker, asker.data(), Type::Reticulum::DESTINATION_LENGTH);
 		slot->have_asker = true;
+	}
+	if (ext.size() == Cryptography::Stamps::PR_EXT_LEN) {
+		memcpy(slot->ext, ext.data(), Cryptography::Stamps::PR_EXT_LEN);
+		slot->have_ext = true;
 	}
 	slot->due  = OS::time() + delay;
 	slot->used = true;
@@ -4265,7 +4404,8 @@ static inline bool announce_rec_timed(const Transport::AnnounceRec& r) {
 		}
 		DEBUGF("path request %s: repeating on %s toward a gateway (distance %u)",
 			destination_hash.toHex().c_str(), on_interface.toString().c_str(), (unsigned)own_distance());
-		request_path(destination_hash, on_interface, tag);
+		request_path(destination_hash, on_interface, tag, false,
+		             r.have_ext ? Bytes(r.ext, Cryptography::Stamps::PR_EXT_LEN) : Bytes(Bytes::NONE));
 	}
 }
 
@@ -4364,6 +4504,28 @@ static Bytes short_pr_resolve(const Bytes& label, const std::map<Bytes, Destinat
 					tag_bytes = tag_bytes.left(Type::Identity::TRUNCATED_HASHLENGTH/8);
 				}
 
+				/* Spangap fork: the stamp extension rides only on a full 64-byte
+				 * request. A good one is passed along with the request; anything
+				 * else is dropped here when enforcing — except a LoRa short
+				 * request, which has a two-byte tag and no room for a stamp. */
+				const size_t DL = Type::Identity::TRUNCATED_HASHLENGTH/8;
+				Bytes ext;
+				if (data.size() == 3 * DL + Cryptography::Stamps::PR_EXT_LEN) ext = data.mid(3 * DL);
+				bool stamp_ok = false;
+				if (ext.size() == Cryptography::Stamps::PR_EXT_LEN && ext.data()[0] == Cryptography::Stamps::EXT_MARKER) {
+					Bytes material = destination_hash + tag_bytes;
+					stamp_ok = Cryptography::Stamps::valid(material.data(), material.size(),
+						ext.data() + Cryptography::Stamps::EXT_HEADER_LEN, Cryptography::Stamps::STAMP_LEN,
+						Cryptography::Stamps::cost_fp(Cryptography::Stamps::PR_COST));
+				}
+				if (!stamp_ok) ext = {Bytes::NONE};
+				bool short_form = tag_bytes.size() < DL && short_pr_is_label(destination_hash);
+				if (!stamp_ok && _stamps_enforce && !short_form) {
+					_stamp_rejects++;
+					DBGF_DEMOTE("Ignoring path request for %s without a valid stamp", destination_hash.toHex().c_str());
+					return;
+				}
+
 				Bytes unique_tag = destination_hash + tag_bytes;
 				//TRACEF("Transport::path_request_handler: unique_tag: %s", unique_tag.toHex().c_str());
 
@@ -4387,7 +4549,8 @@ static Bytes short_pr_resolve(const Bytes& label, const std::map<Bytes, Destinat
 						from_local_client(packet),
 						packet.receiving_interface(),
 						requesting_transport_instance,
-						tag_bytes
+						tag_bytes,
+						ext
 					);
 				}
 				else {
@@ -4405,7 +4568,7 @@ static Bytes short_pr_resolve(const Bytes& label, const std::map<Bytes, Destinat
 	}
 }
 
-/*static*/ void Transport::path_request(const Bytes& destination_hash, bool is_from_local_client, const Interface& attached_interface, const Bytes& requestor_transport_id /*= {}*/, const Bytes& tag /*= {}*/) {
+/*static*/ void Transport::path_request(const Bytes& destination_hash, bool is_from_local_client, const Interface& attached_interface, const Bytes& requestor_transport_id /*= {}*/, const Bytes& tag /*= {}*/, const Bytes& ext /*= {}*/) {
 	TRACE("Transport::path_request");
 	bool should_search_for_unknown = false;
 	std::string interface_str;
@@ -4589,13 +4752,12 @@ TRACEF("announce_packet str: %s", announce_packet.toString().c_str());
 			return;
 		}
 		DBGF_DEMOTE("path request %s%s from local client: forwarding", destination_hash.toHex().c_str(), interface_str.c_str());
-		Bytes request_tag = Identity::get_random_hash();
 		for (auto& [hash, interface] : _interfaces) {
 			// A local client's search is this node's own errand: every OUT
 			// interface except the client's own is asked. Whose errands get
 			// run at all is the requestor-side gate in path_search_possible.
 			if (interface != attached_interface) {
-				request_path(destination_hash, interface, request_tag);
+				request_path(destination_hash, interface, tag, false, ext);
 			}
 		}
 	}
@@ -4627,7 +4789,7 @@ TRACEF("announce_packet str: %s", announce_packet.toString().c_str());
 					destination_hash.toHex().c_str(), interface_str.c_str(),
 					asker == DISTANCE_UNKNOWN ? "unknown distance" : (asker >= DISTANCE_NONE ? "no gateway" : "a greater distance"),
 					(unsigned)own, delay);
-				repeat_schedule(destination_hash, tag, attached_interface, delay, requestor_transport_id);
+				repeat_schedule(destination_hash, tag, attached_interface, delay, requestor_transport_id, ext);
 			}
 		}
 
@@ -4671,7 +4833,7 @@ TRACEF("announce_packet str: %s", announce_packet.toString().c_str());
 					TRACEF("Transport::path_request: requesting path on interface %s", interface.toString().c_str());
 					// Use the previously extracted tag from this path request
 					// on the new path requests as well, to avoid potential loops
-					request_path(destination_hash, interface, tag, true);
+					request_path(destination_hash, interface, tag, true, ext);
 				}
 			}
 		}
@@ -4681,7 +4843,7 @@ TRACEF("announce_packet str: %s", announce_packet.toString().c_str());
 		// client interfaces
 		DBGF_DEMOTE("Forwarding path request for destination %s%s to local clients", destination_hash.toHex().c_str(), interface_str.c_str());
 		for (const Interface& interface : _local_client_interfaces) {
-			request_path(destination_hash, interface);
+			request_path(destination_hash, interface, tag, false, ext);
 		}
 	}
 	else {

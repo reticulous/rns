@@ -92,6 +92,10 @@ constexpr uint16_t RNSD_PORT_CHANNEL = 11;
  *  never a lifetime guarantee — so there is no reply to wait for. */
 constexpr uint16_t RNSD_PORT_DIR = 12;
 
+/** Stamp worker → rnsd (aux, internal). A finished stamp search, applied on
+ *  the rnsd task (rnsd_stamps.cpp). Not for consumers. */
+constexpr uint16_t RNSD_PORT_STAMP = 13;
+
 enum : uint8_t {
     RNSD_DIR_OP_CLAIM       = 0x00,  /* assert/refresh a claim */
     RNSD_DIR_OP_CLAIM_TOUCH = 0x01,  /* restamp an existing claim */

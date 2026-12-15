@@ -148,3 +148,83 @@ ED25519_FN(curved25519_scalarmult_basepoint) (curved25519_key pk, const curved25
 	curve25519_contract(pk, yplusz);
 }
 
+/*
+	Spangap fork: consecutive X25519 public keys, for the link-request stamp
+	search. From a clamped scalar k it yields u(k·B), u((k+8)·B), … by adding
+	8·B to the Edwards point each step and converting to the Montgomery
+	u-coordinate, u = (Z + Y) / (Z − Y), with one inversion per batch shared by
+	Montgomery's trick. That is a few field multiplications per key where a
+	fresh scalar multiplication is thousands.
+
+	The state is plain data at the start of the caller's buffer, never located
+	by rounding the buffer's address: a search is copied between buffers, and
+	state found by rounding moves when a copy lands at another alignment.
+*/
+typedef struct {
+	ge25519 p;
+	ge25519_pniels step;
+} x25519_walk_state;
+
+typedef char x25519_walk_fits[(sizeof(x25519_walk_state) <= sizeof(x25519_walk)) ? 1 : -1];
+
+static x25519_walk_state *
+x25519_walk_state_of(x25519_walk *w) {
+	return (x25519_walk_state *)w->w;
+}
+
+void
+ED25519_FN(x25519_walk_start) (x25519_walk *w, const curved25519_key k) {
+	x25519_walk_state *st = x25519_walk_state_of(w);
+	curved25519_key ec;
+	unsigned char eight[32] = {8};
+	bignum256modm s;
+	ge25519 ALIGN(16) b8;
+	size_t i;
+
+	for (i = 0; i < 32; i++) ec[i] = k[i];
+	ec[0] &= 248;
+	ec[31] &= 127;
+	ec[31] |= 64;
+
+	expand_raw256_modm(s, ec);
+	ge25519_scalarmult_base_niels(&st->p, ge25519_niels_base_multiples, s);
+
+	expand_raw256_modm(s, eight);
+	ge25519_scalarmult_base_niels(&b8, ge25519_niels_base_multiples, s);
+	ge25519_full_to_pniels(&st->step, &b8);
+}
+
+#define X25519_WALK_BATCH 16
+
+void
+ED25519_FN(x25519_walk_next) (x25519_walk *w, unsigned char (*u)[32], size_t n) {
+	x25519_walk_state *st = x25519_walk_state_of(w);
+	bignum25519 ALIGN(16) num[X25519_WALK_BATCH], den[X25519_WALK_BATCH], acc[X25519_WALK_BATCH];
+	bignum25519 ALIGN(16) inv, t;
+	ge25519_p1p1 ALIGN(16) r;
+	size_t i, m;
+
+	while (n) {
+		m = n < X25519_WALK_BATCH ? n : X25519_WALK_BATCH;
+		for (i = 0; i < m; i++) {
+			curve25519_add_reduce(num[i], st->p.y, st->p.z);
+			curve25519_sub_reduce(den[i], st->p.z, st->p.y);
+			ge25519_pnielsadd_p1p1(&r, &st->p, &st->step, 0);
+			ge25519_p1p1_to_full(&st->p, &r);
+		}
+		curve25519_copy(acc[0], den[0]);
+		for (i = 1; i < m; i++) curve25519_mul(acc[i], acc[i - 1], den[i]);
+		curve25519_recip(inv, acc[m - 1]);
+		for (i = m - 1; i > 0; i--) {
+			curve25519_mul(t, inv, acc[i - 1]);
+			curve25519_mul(inv, inv, den[i]);
+			curve25519_mul(t, num[i], t);
+			curve25519_contract(u[i], t);
+		}
+		curve25519_mul(t, num[0], inv);
+		curve25519_contract(u[0], t);
+		u += m;
+		n -= m;
+	}
+}
+

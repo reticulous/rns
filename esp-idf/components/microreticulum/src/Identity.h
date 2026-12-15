@@ -21,6 +21,7 @@
 #include "Cryptography/Ed25519.h"
 #include "Cryptography/X25519.h"
 #include "Cryptography/Token.h"
+#include "Cryptography/Stamps.h"
 #include "Utilities/Memory.h"
 
 #include <map>
@@ -133,6 +134,12 @@ namespace RNS {
 		 * layout; both fail closed on a packet too short to hold the field. */
 		static Bytes announce_ratchet(const Packet& packet);
 		static size_t announce_app_data_offset(const Packet& packet);
+		/* app_data with any stamp extension stripped — what every reader of an
+		 * announce's app_data must use (rns/INTERNALS.md §1.1.4). */
+		static Bytes announce_app_data(const Packet& packet);
+		static bool announce_ext(const Packet& packet, Cryptography::Stamps::AnnounceExt& ext);
+		static Bytes strip_announce_ext(const Bytes& app_data);
+		static double recall_link_cost(const Bytes& destination_hash);
 
 		/* The ratchet a destination last advertised: empty when it advertises
 		 * none, when we hold no announce for it, or when that announce is

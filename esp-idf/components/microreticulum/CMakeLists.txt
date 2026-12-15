@@ -30,6 +30,7 @@ set(MICRORET_SRCS
     "src/Cryptography/Token.cpp"
     "src/Cryptography/X25519.cpp"
     "src/Cryptography/Ed25519.cpp"
+    "src/Cryptography/Stamps.cpp"
     # AES.h, HMAC.h, Random.h, PKCS7.h are header-only.
     # CBC.cpp/h dropped — AES.h calls mbedtls_aes_crypt_cbc directly.
 
@@ -155,4 +156,12 @@ set_source_files_properties(
     src/donna/x25519.c
     PROPERTIES COMPILE_OPTIONS
     "-Wno-unused-function;-Wno-unused-const-variable;-Wno-sign-compare;-Wno-implicit-fallthrough;-Wno-stringop-overread"
+)
+
+# The stamp searches are hot loops over SHA-256 and field arithmetic; the
+# project-wide size optimisation costs them more than the bytes it saves.
+set_source_files_properties(
+    src/Cryptography/Stamps.cpp
+    PROPERTIES COMPILE_OPTIONS
+    "-O2"
 )

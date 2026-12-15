@@ -17,4 +17,7 @@ idf_component_register(
         # rnsd.cpp is the only consumer that touches the mR types directly.
         # The header surface (rnsd.h / ports.h) exposes only byte arrays.
         microreticulum
+        # rnsd_stamps.cpp drives the SHA peripheral directly for stamp searches.
+        mbedtls
+        hal
 )

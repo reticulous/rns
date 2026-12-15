@@ -44,7 +44,9 @@ rns/
 │   │   └── ports.h       ITS port constants + frame opcodes shared with consumers
 │   ├── src/
 │   │   ├── rnsd.cpp            the rnsd task: identity, Transport, iface table, links
-│   │   └── rnsd_peers.cpp      the neighbourhood: nodes, their peers, the shared `n` printer
+│   │   ├── rnsd_peers.cpp      the neighbourhood: nodes, their peers, the shared `n` printer
+│   │   └── rnsd_stamps.cpp     the stamp worker: announce, path-request and link-key searches
+│   ├── test/                   host tests for the stamp code (`make -C esp-idf/test`)
 │   ├── conditional/spangap-lcd/
 │   │   └── …/rnsd_pills_lcd.cpp   the status-bar pills, where there is a display
 │   └── components/
@@ -535,6 +537,61 @@ session that asked is long gone by then. `rnsdDestinationHashFromIdentityHash`
 is what turns an operator-supplied identity hash into that address, needing
 neither the public key nor an announce.
 
+## Stamps — proof of work on announces, path requests and links
+
+```
+announce       … signature ‖ app_data ‖ C1 00 stamp(14) lr_cost(2)
+                 SHA-256(dest ‖ pubkey ‖ name_hash ‖ stamp)  ≥ 23.5
+path request   dest(16) ‖ transport_id(16) ‖ tag(16) ‖ C1 00 stamp(14)
+                 SHA-256(dest ‖ tag ‖ stamp)                  ≥ 15.8
+link request   x25519_pub(32) ‖ ed25519_pub(32) ‖ [mtu]   — no extra bytes:
+                 SHA-256(dest ‖ ed25519_pub ‖ x25519_pub)     ≥ lr_cost the
+                 destination announced (12.5 where it announced none)
+```
+
+A stamp's value is how many leading zero bits its hash has, to 1/256 of a bit;
+each extra bit doubles the work of making one and costs one hash to check. Stock
+Reticulum stamps all three and enforces them by default: an announce, path
+request or link request without a good enough stamp is dropped, silently, by
+every stock node and relay. This node does the same, with two switches in the
+Reticulum settings:
+
+- **`s.rnsd.stamps.generate`** — stamp what this node originates. Off, it goes
+  unstamped and stock nodes ignore it.
+- **`s.rnsd.stamps.enforce`** — drop unstamped and under-stamped announces,
+  path requests and link requests arriving here. It also sets the link-request
+  cost this node announces: 12.5 while enforcing, 0 otherwise, so peers do not
+  grind for a node that would not check.
+
+**An announce stamp is made once per destination and kept.** What it covers
+never changes for a destination, so the stamp is stored at
+`secrets.rnsd.stamps.<dest>` and reused on every announce for good. Until it
+exists the destination does not announce at all — an unstamped announce would
+only be thrown away — and the moment it is made the destination announces on
+every interface. On an ESP32-S3 a stamp takes about a minute on average (it is
+a random search, so some take seconds and a few take several minutes), once,
+on the first boot that hosts the destination.
+
+**A path request is stamped fresh each time** — the stamp covers its random
+tag — which costs well under a second. A relay passes the original stamp on
+unchanged; the transport id it inserts is not covered.
+
+**A link request's stamp is its key.** The initiator keeps choosing ephemeral
+keys until one hashes low enough, so nothing on the wire grows. The link sits
+in `awaiting_path` while that runs (typically under two seconds at the default
+cost) and fails with `last_error = stamp_failed` if no key is found in 15 s — a
+destination announcing a cost far above the default.
+
+Inbound, the stamp is checked before the signature, and stripped from app_data
+before anything reads it: consumers see the same app_data an unstamped
+announce carried. LoRa short path requests (`s.lora.<n>.short_pr`) are exempt
+from enforcement, having no room for a stamp. With enforcement off, an
+unstamped path request this node passes on goes out marked as relayed-unstamped,
+as stock Reticulum marks it, and an enforcing node beyond drops it.
+
+Counters: `rnsd.stats.stamps.made` and `.failed` for what this node made,
+`.rejected` for what arrived without a good enough stamp.
+
 ## Status-line pills
 
 One pill per interface **class** in the top status line, on the display and in
@@ -683,6 +740,8 @@ telemetry are published under `rnsd.*` and `rns.ready` for anything to observe.
 | `s.rnsd.gateway.horizon_s` | `5400` | How long a neighbour's declared distance counts after the announce that carried it — three of LoRa's default half-hour beats. |
 | `s.rnsd.prove_incoming` | `1` | Emit delivery proofs for inbound packets we receive. |
 | `s.rnsd.ratchets` | `1` | Advertise a rotating ratchet key on every hosted destination's announces, so senders encrypt to it instead of our long-term identity key and past traffic stays unreadable if that key later leaks. Costs 32 bytes per announce. Live — a change reaches destinations already up. Off is interoperable in both directions: senders fall back to the identity key, and we still encrypt to a peer's ratchet when they advertise one. |
+| `s.rnsd.stamps.generate` | `1` | Stamp announces, path requests and link requests this node originates ("Stamps", above). Off, stock nodes ignore all three. Live. |
+| `s.rnsd.stamps.enforce` | `1` | Drop announces, path requests and link requests arriving without a good enough stamp, and announce a link-request cost of 12.5 (0 when off). Live. |
 | `s.rnsd.proof_timeout_s` | `60` | Deadline for an outbound delivery-proof receipt, stamped onto the µR receipt too so Transport keeps it validatable for exactly as long as rnsd waits. Consumers read this knob to set their own backstop above it, so raising it here moves both. |
 | `s.rnsd.link.path_timeout_s` | `30` | Path-request / link-request retry budget: how long a link or channel waits for a path, asking again every 30 s. A floor — the budget is never shorter than a round trip across the widest gateway distance, 96 s (`rnsdPathBudgetS`, "Finding the way out"). |
 | `s.rnsd.link.request_timeout_s` | `15` | Request/response (page fetch) timeout. |
@@ -709,6 +768,7 @@ telemetry are published under `rnsd.*` and `rns.ready` for anything to observe.
 | `rnsd.stats.dir.{guard_drops,evictions,recall_miss,seq_retries}` | Announces suppressed as replays, records evicted, public keys asked for and not held, and reader/writer races on a record. |
 | `rnsd.stats.announce.rate_blocked` | Announce rebroadcasts withheld by the per-destination rate limit: a destination announcing faster than its interface's rate target, past the grace, is stored but not relayed. |
 | `rnsd.stats.announce.queue_drops` | Announces dropped because an interface's announce queue was full. |
+| `rnsd.stats.stamps.{made,failed,rejected}` | Stamps this node made (announce, path request and link request alike) and failed to make in time, and announces, path requests and link requests dropped for want of a good enough stamp. |
 | `rnsd.dir.{slots,bytes}` | Directory pool capacity and record pool size, published once at boot. |
 | `rnsd.gw.{rssi,snr,timestamp}` | Gateway/infrastructure signal — the received quality (rssi dBm, snr dB) of the transport node that last relayed a packet to us: the last packet addressed to one of our destinations/links that arrived on a signal-capable interface with more than one hop. `timestamp` is device unix-seconds of that sample (UIs fade the indicator out over ~30 min from it). Kept as the last qualifying sample; not cleared on a direct packet. |
 | `rnsd.links.<tag>.{state,direction,aspect,remote_hash,opened_s,last_error,…}` | Per-link state tree, keyed by the caller's `tag` — observable before the link_id exists. |
@@ -789,6 +849,11 @@ reboot black-holes every message already in flight to it, and a rotation time
 that does not survive one turns every reboot into a rotation. Deleting one
 costs whatever was encrypted to those ratchets and nothing else — the
 destination generates a fresh set on its next announce.
+
+`secrets.rnsd.stamps.<dest_hex>` — one per hosted destination: the 14-byte
+announce stamp as hex. Checked against the destination when read, so a stale
+one is simply made again. Deleting one costs the minute or so of work to remake
+it, during which that destination does not announce.
 
 ## CLI
 
