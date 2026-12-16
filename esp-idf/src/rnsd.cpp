@@ -3813,18 +3813,22 @@ static void cliRnsd(const char* args)
         return;
     }
     if (args && cliWantsHelp(args)) {
-        cliPrintf("rnsd                             identity + link summary\n");
-        cliPrintf("rnsd identity                    identity hash + public key\n");
-        cliPrintf("rnsd persist [if-transport]      persist transport state\n");
-        cliPrintf("rnsd reload                      reload / create identity\n");
-        cliPrintf("rnsd memory                      heap usage breakdown\n");
-        cliPrintf("rnsd link <dest_hash> [aspect]   outbound Link probe\n");
-        cliPrintf("rnsd link teardown               drop the active probe link\n");
-        cliPrintf("rnsd links                       pending/active Link table sizes\n");
-        cliPrintf("rnsd clink <dest_hash> [aspect]  consumer-API link\n");
-        cliPrintf("rnsd clink send <text> | close\n");
-        cliPrintf("rnsd creq <dest_hash> <path>     request/response smoke (nomad)\n");
-        cliPrintf("(see also: rnstatus, rnpath, rnprobe)\n");
+        cliPrintf("usage: rnsd [<verb> ...]\n");
+        cliPrintf("  (no args)                       identity, transport, pending/active links\n");
+        cliPrintf("  identity                        identity hash + public key\n");
+        cliPrintf("  persist [if-transport]          persist transport state (currently a no-op)\n");
+        cliPrintf("  reload                          reload / create identity\n");
+        cliPrintf("  mem[ory]                        heap usage breakdown\n");
+        cliPrintf("  link <dest_hash> [aspect]       outbound Link probe (aspect rnstransport.probe)\n");
+        cliPrintf("  link teardown                   drop the active probe link\n");
+        cliPrintf("  links                           pending/active Link table sizes\n");
+        cliPrintf("  clink <dest_hash> [aspect]      consumer-API link (aspect lxmf.delivery)\n");
+        cliPrintf("  clink send <text> | close       send on / close that link\n");
+        cliPrintf("  clink listen <aspect> | off     host a destination accepting inbound Links\n");
+        cliPrintf("  creq <dest_hash> <path> [aspect]\n");
+        cliPrintf("                                  request/response smoke (aspect nomadnetwork.node)\n");
+        cliPrintf("  link/clink/creq are queued to the rnsd task; results land in the log.\n");
+        cliPrintf("  See also: rnstatus, rnpath, rnprobe.\n");
         return;
     }
     if (!args || !*args) {
@@ -4140,16 +4144,17 @@ static void cliRnpath(const char* args)
     truncFullHash(filter_dest, RNSD_DEST_HASH_LEN * 2);
 
     if (show_help) {
-        cliPrintf("%-*s routing paths\n", CLI_HELP_COL, "rnpath [destination]");
-        cliPrintf("-i iface     filter by interface\n");
-        cliPrintf("-m hops      filter by max hops\n");
-        cliPrintf("-n N         row limit (default %d)\n", RNPATH_DEFAULT_LIMIT);
-        cliPrintf("-a --all     no row limit\n");
-        cliPrintf("-s --summary counts only, no rows\n");
-        cliPrintf("-d --drop    drop path to destination\n");
-        cliPrintf("-j --json    JSON output\n");
-        cliPrintf("-r --resolve name and aspect instead of the hash, where known\n");
-        cliPrintf("-R hash      ask that node instead (answer goes to the log)\n");
+        cliPrintf("usage: rnpath [destination] [-i iface] [-m hops] [-n N] [-R hash] [-a] [-s] [-d] [-j] [-r]\n");
+        cliPrintf("  destination           hash prefix to filter on (full hash for -d)\n");
+        cliPrintf("  -i, --iface <iface>   only paths over this interface (exact name)\n");
+        cliPrintf("  -m, --max-hops <n>    only paths of at most <n> hops\n");
+        cliPrintf("  -n, --limit <N>       row limit (default %d)\n", RNPATH_DEFAULT_LIMIT);
+        cliPrintf("  -a, --all             no row limit\n");
+        cliPrintf("  -s, --summary         counts only, no rows\n");
+        cliPrintf("  -d, --drop            drop the path to destination\n");
+        cliPrintf("  -j, --json            JSON output\n");
+        cliPrintf("  -r, --resolve         name and aspect instead of the hash, where known\n");
+        cliPrintf("  -R, --remote <hash>   ask that transport node instead (answer goes to the log)\n");
         return;
     }
 
@@ -4446,7 +4451,7 @@ static void cliRnstatus(const char* args)
 
     /* `help` listing → one line. `-h`/`--help` → detail (handled below). */
     if (args && strcmp(args, "help") == 0) {
-        cliPrintf("%-*s interfaces & traffic\n", CLI_HELP_COL, "rnstatus [filter] [-t] [-j]");
+        cliPrintf("%-*s interfaces & traffic; totals; JSON; gateway; remote\n", CLI_HELP_COL, "rnstatus [...]");
         return;
     }
 
@@ -4478,13 +4483,12 @@ static void cliRnstatus(const char* args)
     }
 
     if (show_help) {
-        cliPrintf("%-*s interfaces & traffic\n", CLI_HELP_COL, "rnstatus [filter]");
-        cliPrintf("%-*s global traffic totals\n", CLI_HELP_COL, "  -t  --totals");
-        cliPrintf("%-*s JSON output\n", CLI_HELP_COL, "  -j  --json");
-        cliPrintf("%-*s gateway distance and the neighbours it comes from\n",
-                  CLI_HELP_COL, "  -g  --gateway");
-        cliPrintf("%-*s ask that node instead (answer goes to the log)\n",
-                  CLI_HELP_COL, "  -R  <identity hash>");
+        cliPrintf("usage: rnstatus [filter] [-t] [-j] [-g] [-R hash]\n");
+        cliPrintf("  filter                only interfaces whose name contains it\n");
+        cliPrintf("  -t, --totals          global traffic totals instead of per-interface\n");
+        cliPrintf("  -j, --json            JSON output\n");
+        cliPrintf("  -g, --gateway         gateway distance and the neighbours it comes from\n");
+        cliPrintf("  -R, --remote <hash>   ask that transport node instead (answer goes to the log)\n");
         return;
     }
 
@@ -4559,12 +4563,13 @@ static void cliRnprobe(const char* args)
     if (aspect.empty() && !hash_hex.empty()) aspect = "rnstransport.probe";
 
     if (show_help || aspect.empty() || hash_hex.empty()) {
-        cliPrintf("%-*s probe destination, measure RTT\n", CLI_HELP_COL, "rnprobe [aspect] <hash>");
-        cliPrintf("aspect    default: rnstransport.probe\n");
-        cliPrintf("-s SIZE   payload bytes (default %d)\n", RNPROBE_DEFAULT_SIZE);
-        cliPrintf("-n N      probe count (only 1 supported for now)\n");
-        cliPrintf("-t SECS   timeout (default %d)\n", RNPROBE_DEFAULT_TIMEOUT);
-        cliPrintf("-w SECS   interval between probes\n");
+        cliPrintf("usage: rnprobe [aspect] <destination_hash> [-s N] [-n N] [-t S] [-w S]\n");
+        cliPrintf("  aspect                default rnstransport.probe\n");
+        cliPrintf("  destination_hash      32 hex (or full 64); grouped hex words are joined\n");
+        cliPrintf("  -s, --size <bytes>    payload bytes (default %d)\n", RNPROBE_DEFAULT_SIZE);
+        cliPrintf("  -n, --probes <N>      probe count (only 1 is sent)\n");
+        cliPrintf("  -t, --timeout <s>     timeout in seconds (default %d)\n", RNPROBE_DEFAULT_TIMEOUT);
+        cliPrintf("  -w, --wait <s>        interval between probes (unused while only 1 is sent)\n");
         return;
     }
     if (probes > 1)
@@ -9481,10 +9486,15 @@ static void cliRns(const char* args)
     if (!args) args = "";
     while (*args == ' ') args++;
 
-    if (strcmp(args, "-h") == 0 || strcmp(args, "help") == 0 || cliWantsHelp(args)) {
-        cliPrintf("rns              show ecosystem status (rnsd.up)\n");
-        cliPrintf("rns start        bring rnsd + all ifaces/clients up, in order\n");
-        cliPrintf("rns stop         take the whole ecosystem down (frees memory)\n");
+    if (strcmp(args, "help") == 0) {
+        cliPrintf("%-*s ecosystem status; start/stop rnsd + all ifaces/clients\n", CLI_HELP_COL, "rns [start|stop]");
+        return;
+    }
+    if (cliWantsHelp(args)) {
+        cliPrintf("usage: rns [start|stop]\n");
+        cliPrintf("  (no args)    rnsd.up, rns.ready, registered services, pending/active links\n");
+        cliPrintf("  start        bring rnsd + all ifaces/clients up, in order\n");
+        cliPrintf("  stop         take the whole ecosystem down (frees memory)\n");
         return;
     }
     if (strcmp(args, "start") == 0) { rnsStart(); return; }

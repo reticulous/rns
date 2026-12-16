@@ -858,18 +858,21 @@ it, during which that destination does not announce.
 ## CLI
 
 ```
-rnsd                              identity + link summary, slot usage
+rns                               ecosystem status: rnsd.up, rns.ready, services, links
+rns start | stop                  bring rnsd + all ifaces/clients up in order, or all down
+
+rnsd                              identity, transport, pending/active links
 rnsd identity                     identity hash + public key
-rnsd persist [if-transport]       persist transport state
+rnsd persist [if-transport]       persist transport state (currently a no-op)
 rnsd reload                       reload or create the identity
-rnsd memory                       heap usage breakdown
+rnsd mem[ory]                     heap usage breakdown
 rnsd link <dest_hash> [aspect]    one-shot outbound Link probe
 rnsd link teardown                drop the probe link
 rnsd links                        pending/active Link table sizes
 rnsd clink <dest_hash> [aspect]   open a consumer-API link (debug)
 rnsd clink send <text> | close
 rnsd clink listen <aspect> | off  host a destination, accept inbound links
-rnsd creq <dest_hash> <path>      request/response smoke test (page fetch)
+rnsd creq <dest_hash> <path> [aspect]  request/response smoke test (page fetch)
 
 rnstatus [filter] [-t] [-j]       interfaces & traffic — node header + per-iface block
 rnstatus -g                       gateway distance and the neighbour declarations behind it
