@@ -8776,7 +8776,7 @@ static void clinkTaskMain(void*)
             storageUnsubscribe("rnsd.cmd.creq");
             itsServerPortClose(CLINK_INBOX_PORT);
             s_clink_task = nullptr;
-            vTaskDelete(nullptr);
+            killSelf();
         }
     }
 }
@@ -9088,8 +9088,12 @@ static void rnsdTaskMain(void*)
     });
     NOW_AND_ON_CHANGE("s.rnsd.hashlist_max", {
         /* ~150 B an entry, always full: ten times the entries where the
-         * heap they land on is PSRAM. */
+         * heap they land on is PSRAM, three times with only 2 MB of it. */
+#if CONFIG_SPANGAP_MEM_PSRAM_2MB
+        int def = 300;
+#else
         int def = heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0 ? 1000 : 100;
+#endif
         RNS::Transport::hashlist_maxsize(storageGetInt(key, def));
     });
     NOW_AND_ON_CHANGE("s.rnsd.path.request_tags_max", {

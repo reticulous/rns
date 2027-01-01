@@ -714,7 +714,7 @@ telemetry are published under `rnsd.*` and `rns.ready` for anything to observe.
 | `s.rnsd.enable` | `1` | Master switch — is this node on the mesh at all. **Read once at boot**: when `0`, rnsd brings up no Transport/ports and never sets `rns.ready`, so interfaces and clients never start. **Changing it requires a reboot.** |
 | `s.rnsd.transport_enabled` | `0` | Act as a Reticulum transport node (forward for others). The whole of that decision: it is per node, not per interface, and no interface setting overrides it either way — an interface's mode and service radius shape which routes are kept and advertised, never whether traffic is carried. Live (no reboot). |
 | `s.rnsd.announce.table_max` | `100` | Slots in the announce retransmission queue. Read once at Transport start: the queue is one fixed ring, so raising it later clamps rather than growing. |
-| `s.rnsd.hashlist_max` | `100`, `1000` with PSRAM | Packet-hashlist (dedup) capacity cap (`Transport::hashlist_maxsize`). |
+| `s.rnsd.hashlist_max` | `100`, `1000` with PSRAM, `300` with only 2 MB of it | Packet-hashlist (dedup) capacity cap (`Transport::hashlist_maxsize`). |
 | `s.rnsd.path.max` | `500` | Soft cap on resident directory records with a route. The directory's own slot count is the hard bound; this holds the resident set below it, and the derived pool budget is sized so the slots exist for it where PSRAM allows. |
 | `s.rnsd.path.request_tags_max` | `256` | Pending path-request tag cap (`Transport::max_pr_tags`). |
 | `s.rnsd.path.ttl` | `86400` | Path-entry age-out, seconds (`Transport::destination_timeout`). |
@@ -747,7 +747,7 @@ telemetry are published under `rnsd.*` and `rns.ready` for anything to observe.
 | `s.rnsd.link.request_timeout_s` | `15` | Request/response (page fetch) timeout. |
 | `s.rnsd.link.max_inbound_resources_total` | `4` | Concurrent inbound Resource cap across all links. |
 | `s.rnsd.its_no_pool` | `0` | Disable the ITS server inbox pool (debug). |
-| `s.lxmf.max_resource_size` | `262144` | Size gate for accepting an inbound Resource. |
+| `s.lxmf.max_resource_size` | `262144`, `49152` with 2 MB of PSRAM (seeded by lxmf) | Size gate for accepting an inbound Resource. |
 | `s.net.up_wait_s` | `20` | Boot barrier: how long to wait for the network at startup. |
 | `s.rns.boot_min_s` | `10` | Mesh-safety boot window, floor: seconds from boot before the ecosystem may come up and first transmit. Always served — a boot-looping node must not be able to spam the shared medium with re-announces, and nothing cancels this part. |
 | `s.rns.boot_max_s` | `300` | Same window, ceiling: how much longer an *unattended* node holds. Cancelled by `sys.human_detected` — the first keystroke on a console, USB host on the console, any touch/button/key on the device's screen, or click in the web UI drops the rest of the hold, since someone at the controls is not a bootloop. A node with a screen therefore serves the full ceiling only while nobody is touching it. |

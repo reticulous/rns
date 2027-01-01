@@ -1583,7 +1583,7 @@ Messages larger than one Link packet (~440 B encrypted) ride a Reticulum
 ITS data path:
 
 - **Inbound** — rnsd accepts the advertised Resource (gated by
-  `s.lxmf.max_resource_size`, default 262144, and `s.rnsd.link.max_inbound_resources_total`,
+  `s.lxmf.max_resource_size`, default 262144 (49152 with 2 MB of PSRAM), and `s.rnsd.link.max_inbound_resources_total`,
   default 4, across all links), reassembles it into a PSRAM buffer, and opens a
   one-shot ITS connection to the consumer's resource-aux port with
   `RNSD_LINK_RESOURCE_INBOUND_DONE`. The consumer then **owns `buf`** and must
