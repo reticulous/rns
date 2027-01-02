@@ -32,7 +32,6 @@
 #define RNSD_STAMPS_HW 1
 #include "sha/sha_core.h"
 #include "hal/sha_ll.h"
-#include "soc/hwcrypto_reg.h"
 #else
 #define RNSD_STAMPS_HW 0
 #endif
@@ -272,7 +271,9 @@ bool hwStep(Job& j, uint32_t attempts)
         hwNonce(j, j.hw_counter);
         hwHash(j);
         ++j.hw_attempts;
-        uint32_t hi = __builtin_bswap32(REG_READ(SHA_H_BASE));
+        uint32_t h0;
+        sha_ll_read_digest(SHA2_256, &h0, 1);
+        uint32_t hi = __builtin_bswap32(h0);
         if (hi <= j.target_hi) {
             alignas(4) uint8_t d[32];
             sha_ll_read_digest(SHA2_256, d, 8);
