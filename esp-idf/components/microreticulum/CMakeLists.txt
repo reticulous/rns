@@ -87,10 +87,9 @@ idf_component_register(
         mbedtls
         # esp_hw_support — for esp_fill_random (RNG backend for ed25519-donna).
         esp_hw_support
-        # cJSON ships as ESP-IDF's `json` component — replaces ArduinoJson.
-        json
         # spangap-core — for log macros (info/warn/err/...) once Log.cpp is
-        # rerouted into the build.
+        # rerouted into the build, and for cJSON (replacing ArduinoJson), which
+        # it requires publicly.
         spangap-core
         # bzip2 — Resource.cpp (de)compresses bz2 Resource payloads
         # (NomadNet/Reticulum compress with bz2; every client speaks it).

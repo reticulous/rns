@@ -12,7 +12,6 @@ idf_component_register(
     INCLUDE_DIRS "include" ${SPANGAP_CONDITIONAL_INCLUDE_DIRS}
     REQUIRES
         ${SPANGAP_REQUIRES}
-        json  # cJSON for path-table marshalling
     PRIV_REQUIRES
         # rnsd.cpp is the only consumer that touches the mR types directly.
         # The header surface (rnsd.h / ports.h) exposes only byte arrays.

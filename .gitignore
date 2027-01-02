@@ -37,4 +37,5 @@ esp-idf/build/
 
 # Host test build output
 esp-idf/test/stamps_test
+esp-idf/test/crypto_test
 esp-idf/test/*.o

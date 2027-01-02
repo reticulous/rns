@@ -32,6 +32,7 @@
 #include <vector>
 #include <string>
 #include <memory>
+#include <stdexcept>
 
 // Finds the start of the first occurrence of the substring needle of length needlelen in the  memory  area  haystack  of length haystacklen.
 inline void* memmem(const void* haystack, size_t haystack_len, const void* needle, size_t needle_len) {
