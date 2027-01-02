@@ -915,6 +915,18 @@ hosted here and gives the consumer the connection outbound-only, which is all a
 probe ever needed — sending recalls the *target's* identity and builds an OUT
 destination of its own.
 
+**The hash names an identity, not the destination the probe goes to.** The
+packet is addressed to the probe aspect derived for the identity that announced
+the hash given, so the hash must be one announced under the target's
+*transport* identity — a `rnstransport.remote.management` or
+`rnstransport.probe` address, as `ble_if n`/`lora n` list them. An
+`lxmf.delivery` address belongs to the node's LXMF account identity, a
+different key pair, and deriving `rnstransport.probe` from it yields a
+destination nobody hosts: the far end logs `DATA arrived for dest … — no local
+destination` and no proof ever comes. The verb's `sent to`/`proof from` lines
+echo the hash typed, not the derived one, so the mismatch does not show in its
+own output.
+
 Run any of these on-device through `spangap cli "<command>"`.
 
 ## Browser
